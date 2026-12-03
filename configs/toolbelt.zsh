@@ -13,7 +13,7 @@ setopt HIST_IGNORE_DUPS
 setopt HIST_IGNORE_SPACE
 
 # ── Completions ──
-autoload -Uz compinit && compinit
+autoload -Uz compinit && compinit -u
 zstyle ':completion:*' menu select
 zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'   # case-insensitive both ways
 zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"     # color the completion menu

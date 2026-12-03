@@ -1,0 +1,11 @@
+# Brewfile.admin — GUI app casks that install into /Applications and therefore
+# need an admin. These are deliberately NOT in the main Brewfile or the default
+# install run, which must stay privilege-free for non-root users.
+#
+# Install once, as an admin:  ./install.sh --admin
+#                        or:  brew bundle --file=Brewfile.admin
+# On a shared machine they land in the shared Homebrew prefix for every user.
+
+cask "iterm2"                 # terminal (config in configs/iterm2/)
+cask "visual-studio-code"     # editor
+cask "orbstack"               # docker/compose runtime + Linux VMs (lighter than Docker Desktop)

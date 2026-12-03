@@ -31,25 +31,29 @@ Usage: ./install.sh [components...]
 With no arguments, installs everything. Pass one or more component flags to
 install only those parts:
 
-  --deps      Homebrew (if missing) + Brewfile packages/casks
+  --deps      Brewfile formulae + user-level casks (needs no admin)
   --shell     hook the zsh config into ~/.zshrc and ~/.zshenv
   --iterm     copy iTerm2 preferences into ~/Library/Preferences
   --tmux      symlink tmux.conf into ~/.config/tmux
   --yazi      symlink yazi configs into ~/.config/yazi
   --skills    symlink skills into ~/.claude/skills
   --bin       symlink bin/ scripts into ~/.local/bin
-  --all       everything (the default)
+  --admin     GUI app casks (Brewfile.admin) — needs admin; NOT in --all
+  --all       everything privilege-free (the default; excludes --admin)
   -h, --help  show this help
 
 Examples:
-  ./install.sh                 # full setup
+  ./install.sh                 # full privilege-free setup
   ./install.sh --iterm         # just the iTerm2 config
-  ./install.sh --shell --deps  # shell config + Homebrew deps
+  ./install.sh --shell --deps  # shell config + Brewfile deps
+  ./install.sh --admin         # GUI apps (run once by an admin)
 EOF
 }
 
 # ── Parse args: enable selected components (default = all) ──
-do_deps=false do_shell=false do_iterm=false do_tmux=false do_yazi=false do_skills=false do_bin=false
+# do_admin is intentionally excluded from the no-arg default and --all: GUI app
+# casks need admin, and the default run must stay privilege-free. Pass --admin.
+do_deps=false do_shell=false do_iterm=false do_tmux=false do_yazi=false do_skills=false do_bin=false do_admin=false
 if [ "$#" -eq 0 ]; then
   do_deps=true do_shell=true do_iterm=true do_tmux=true do_yazi=true do_skills=true do_bin=true
 else
@@ -62,6 +66,7 @@ else
       --yazi)   do_yazi=true ;;
       --skills) do_skills=true ;;
       --bin)    do_bin=true ;;
+      --admin)  do_admin=true ;;
       --all)    do_deps=true do_shell=true do_iterm=true do_tmux=true do_yazi=true do_skills=true do_bin=true ;;
       -h|--help) usage; exit 0 ;;
       *) printf 'Unknown option: %s\n\n' "$arg" >&2; usage >&2; exit 2 ;;
@@ -99,18 +104,23 @@ hook() {
   } >> "$dest"
 }
 
-# ── Dependencies: Homebrew + Brewfile ──
-# Use the machine's standard shared prefix (/opt/homebrew on Apple Silicon,
-# /usr/local on Intel, else whatever brew is on PATH). Installing Homebrew itself
-# needs admin, so it is a one-time prerequisite an admin performs — this per-user
-# script never runs the official installer and never creates an unsupported
-# $HOME/homebrew prefix.
-install_deps() {
-  local brew_bin="" cand
+# resolve_brew — print the path to the machine's standard shared Homebrew
+# (/opt/homebrew on Apple Silicon, /usr/local on Intel, else whatever `brew` is
+# on PATH), or return non-zero if none is found. Homebrew itself is a one-time,
+# admin-installed prerequisite — this script never installs it and never creates
+# an unsupported $HOME/homebrew prefix.
+resolve_brew() {
+  local cand
   for cand in /opt/homebrew/bin/brew /usr/local/bin/brew "$(command -v brew 2>/dev/null)"; do
-    if [ -n "$cand" ] && [ -x "$cand" ]; then brew_bin="$cand"; break; fi
+    if [ -n "$cand" ] && [ -x "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
   done
-  if [ -z "$brew_bin" ]; then
+  return 1
+}
+
+# ── Dependencies: Brewfile (formulae + user-level casks; needs NO admin) ──
+install_deps() {
+  local brew_bin
+  if ! brew_bin="$(resolve_brew)"; then
     cat >&2 <<'EOF'
 ==> Homebrew not found. An admin must install it ONCE and share it with all users:
       /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
@@ -123,12 +133,24 @@ EOF
     exit 1
   fi
   eval "$("$brew_bin" shellenv)"
-
-  # Non-fatal: casks that install to /Applications may need admin, which a
-  # non-root user lacks. Let those fail without blocking the rest of the setup.
   info "Installing Brewfile dependencies…"
   "$brew_bin" bundle --file="$REPO/Brewfile" \
-    || info "some Brewfile entries failed (casks may need admin); continuing"
+    || info "some Brewfile entries failed; continuing"
+}
+
+# ── Admin: GUI app casks from Brewfile.admin (needs admin) ──
+# Apps install into /Applications, which a non-root user can't write — so these
+# are NOT part of the default run. An admin installs them once (./install.sh
+# --admin); on a shared machine they land in the shared prefix for everyone.
+install_admin() {
+  local brew_bin
+  if ! brew_bin="$(resolve_brew)"; then
+    info "skip  --admin: Homebrew not found (see install_deps handoff)"
+    return
+  fi
+  eval "$("$brew_bin" shellenv)"
+  info "Installing admin app casks (needs admin for /Applications)…"
+  "$brew_bin" bundle --file="$REPO/Brewfile.admin"
 }
 
 # ── Shell: hook the config into existing dotfiles ──
@@ -247,6 +269,7 @@ install_bin() {
 }
 
 $do_deps   && install_deps
+$do_admin  && install_admin
 $do_shell  && install_shell
 $do_iterm  && install_iterm
 $do_tmux   && install_tmux

@@ -1,4 +1,6 @@
-# Brewfile — machine dependencies. Install with `brew bundle`.
+# Brewfile — privilege-free deps: formulae + user-level casks (fonts install to
+# ~/Library/Fonts, no admin). Install with `brew bundle` or `./install.sh --deps`.
+# GUI app casks that need admin (/Applications) live in Brewfile.admin.
 # See configs/README.md for what the shell tools replace/provide.
 
 # ── Shell tools ──
@@ -27,10 +29,5 @@ brew "jq"                     # JSON processor
 brew "yq"                     # YAML/XML/TOML processor
 brew "trash"                  # safe rm → macOS Trash
 
-# ── Apps ──
-cask "iterm2"                 # terminal (config in configs/iterm2/)
-cask "visual-studio-code"     # editor
-cask "orbstack"               # docker/compose runtime + Linux VMs (lighter than Docker Desktop)
-
-# ── Fonts ──
+# ── Fonts (user-level cask: installs to ~/Library/Fonts, no admin) ──
 cask "font-meslo-lg-nerd-font" # Nerd Font for terminal/starship glyphs

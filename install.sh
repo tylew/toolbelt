@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# One-shot bootstrap: installs Homebrew (if missing) + the Brewfile deps, then
-# hooks the toolbelt shell config into your EXISTING dotfiles without replacing
-# them. It appends a small guarded `source` block to ~/.zshrc and ~/.zshenv, so
-# whatever the machine already defines (PATH, dep inits, work config) stays put
-# and the toolbelt layers on top. Idempotent — re-running is a no-op if the
-# block is already present. Uninstall = delete the block between the markers.
+# Per-user bootstrap: installs the Brewfile deps into the machine's shared
+# Homebrew, then hooks the toolbelt shell config into your EXISTING dotfiles
+# without replacing them. It appends a small guarded `source` block to ~/.zshrc
+# and ~/.zshenv, so whatever the machine already defines (PATH, dep inits, work
+# config) stays put and the toolbelt layers on top. Idempotent — re-running is a
+# no-op if the block is already present. Uninstall with ./uninstall.sh.
+#
+# Multi-user / non-root: this script needs NO privileges. It uses the standard
+# shared Homebrew prefix (/opt/homebrew on Apple Silicon, /usr/local on Intel)
+# that an admin installs ONCE per machine — it never runs the official installer
+# (that needs sudo) and never falls back to an unsupported $HOME/homebrew prefix.
 #
 #   git clone https://github.com/tylew/toolbelt && cd toolbelt && ./install.sh
 #
@@ -73,9 +78,11 @@ hook() {
     if ! grep -qF "source \"$fragment\"" "$dest"; then
       info "updating toolbelt block in $dest"
       # Rewrite just the line between the markers.
+      # Match markers as substrings — the BEGIN line carries a trailing
+      # "   (managed by …)" comment, so $0==b would never match.
       awk -v b="$BEGIN" -v e="$END" -v line="source \"$fragment\"" '
-        $0==b {print; print line; skip=1; next}
-        $0==e {skip=0}
+        index($0,b) {print; print line; skip=1; next}
+        index($0,e) {skip=0}
         skip {next}
         {print}
       ' "$dest" > "$dest.tmp" && mv "$dest.tmp" "$dest"
@@ -93,14 +100,35 @@ hook() {
 }
 
 # ── Dependencies: Homebrew + Brewfile ──
+# Use the machine's standard shared prefix (/opt/homebrew on Apple Silicon,
+# /usr/local on Intel, else whatever brew is on PATH). Installing Homebrew itself
+# needs admin, so it is a one-time prerequisite an admin performs — this per-user
+# script never runs the official installer and never creates an unsupported
+# $HOME/homebrew prefix.
 install_deps() {
-  if ! command -v brew >/dev/null 2>&1; then
-    info "Installing Homebrew…"
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-    [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"
+  local brew_bin="" cand
+  for cand in /opt/homebrew/bin/brew /usr/local/bin/brew "$(command -v brew 2>/dev/null)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then brew_bin="$cand"; break; fi
+  done
+  if [ -z "$brew_bin" ]; then
+    cat >&2 <<'EOF'
+==> Homebrew not found. An admin must install it ONCE and share it with all users:
+      /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    Then share the prefix (use /usr/local instead of /opt/homebrew on Intel):
+      sudo chgrp -R staff /opt/homebrew
+      sudo chmod -R g+rwX /opt/homebrew
+      sudo find /opt/homebrew -type d -exec chmod g+s {} +
+    Then re-run ./install.sh — no privileges needed.
+EOF
+    exit 1
   fi
+  eval "$("$brew_bin" shellenv)"
+
+  # Non-fatal: casks that install to /Applications may need admin, which a
+  # non-root user lacks. Let those fail without blocking the rest of the setup.
   info "Installing Brewfile dependencies…"
-  brew bundle --file="$REPO/Brewfile"
+  "$brew_bin" bundle --file="$REPO/Brewfile" \
+    || info "some Brewfile entries failed (casks may need admin); continuing"
 }
 
 # ── Shell: hook the config into existing dotfiles ──

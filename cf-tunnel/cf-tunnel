@@ -411,7 +411,8 @@ class Host:
     def _argv(self, script):
         if self.ssh is None:
             return ["sh", "-c", script]
-        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", self.ssh, "sh -c " + shlex.quote(script)]
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", self.ssh,
+                "sh -c " + shlex.quote(script)]
 
     def run(self, what, script, stdin=None):
         r = self.ctx.runner(self._argv(script), stdin, scrubbed_env(self.ctx.env))
@@ -474,10 +475,20 @@ def make_api(ctx):
     return CF(ctx, token, account)
 
 
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
+
+
+def valid_name(name, what):
+    """Machine names and ssh hosts: no leading '-', so ssh can't parse one as an option."""
+    if not NAME_RE.fullmatch(name or ""):
+        raise Die(f"invalid {what} {name!r}: use letters, digits, '.' and '-', starting with a letter or digit")
+    return name
+
+
 def target_host(ctx, args):
     if args.local and args.ssh:
         raise Die("--local and --ssh are mutually exclusive")
-    return Host(ctx, None if args.local else (args.ssh or args.machine))
+    return Host(ctx, None if args.local else valid_name(args.ssh or args.machine, "ssh host"))
 
 
 def require_tunnel(api, name):
@@ -724,11 +735,12 @@ def cmd_route(ctx, args):
     rec = (api.dns_records(host) or [None])[0]
     if rec and rec.get("content", "").lower() == target:
         if prev and prev.get("content", "").lower() != target:
-            api.call("PATCH", f"/zones/{zid}/dns_records/{rec['id']}",
-                     {k: prev[k] for k in ("type", "name", "content", "proxied") if k in prev})
+            api.mutate("PATCH", f"/zones/{zid}/dns_records/{rec['id']}",
+                       {k: prev[k] for k in ("type", "name", "content", "proxied") if k in prev},
+                       what=f"restore DNS {host} -> {prev.get('content')}")
             ctx.con.warn(f"restored DNS {host} -> {prev.get('content')}")
         else:
-            api.call("DELETE", f"/zones/{zid}/dns_records/{rec['id']}")
+            api.mutate("DELETE", f"/zones/{zid}/dns_records/{rec['id']}", what=f"remove DNS {host}")
             ctx.con.warn(f"removed DNS record {host} so it is not public without Access")
     raise Die(f"https://{host} did not redirect to Access ({seen}); fix the Access app, then re-run route")
 
@@ -742,20 +754,30 @@ def cmd_unroute(ctx, args):
 
     config = api.get_config(tid)
     ingress = list(config.get("ingress") or [])
-    keep = [r for r in ingress if r.get("hostname") != host]
+    keep = [r for r in ingress if r.get("hostname") != host or (r.get("path") and not args.all_paths)]
+    kept_paths = [r["path"] for r in keep if r.get("hostname") == host]
+    if kept_paths:
+        ctx.con.warn(f"keeping path-scoped rules for {host} ({', '.join(kept_paths)}); pass --all-paths to remove them")
     if len(keep) == len(ingress):
         ctx.con.ok(f"no ingress rule for {host} on {args.machine}")
     else:
         put_ingress(ctx, api, tunnel, config, keep, what=f"remove ingress {host} from tunnel {args.machine}")
 
     zid = api.zone_id()
+    remaining = []
     for rec in api.dns_records(host):
         if rec.get("type") == "CNAME" and rec.get("content", "").lower() == target:
             api.mutate("DELETE", f"/zones/{zid}/dns_records/{rec['id']}", what=f"delete DNS {host} -> {target}")
         else:
+            remaining.append(rec)
             ctx.con.warn(f"leaving DNS {rec.get('type')} {host} -> {rec.get('content')}: it is not this tunnel's")
+    if not ctx.dry_run:
+        remaining = api.dns_records(host)  # what is actually left, not what we meant to leave
 
-    if args.delete_access:
+    if args.delete_access and remaining:
+        ctx.con.warn(f"keeping the Access app for {host}: a DNS record for it remains, and deleting Access "
+                     "would leave it public")
+    elif args.delete_access:
         apps = apps_exactly_for(api.access_apps(), host)
         for app in apps:
             if app_domains(app) != [host]:
@@ -918,7 +940,9 @@ def build_parser():
     u = sub.add_parser("unroute", help="remove a hostname's ingress rule and CNAME")
     u.add_argument("machine")
     u.add_argument("hostname")
-    u.add_argument("--delete-access", action="store_true", help="also delete its Access app")
+    u.add_argument("--delete-access", action="store_true",
+                   help="also delete its Access app (only if no DNS record for the name remains)")
+    u.add_argument("--all-paths", action="store_true", help="also remove path-scoped ingress rules for the hostname")
     dry(u)
 
     m = sub.add_parser("rm", help="uninstall a machine's service and delete its tunnel")
@@ -945,6 +969,9 @@ def main(argv=None, *, env=None, transport=None, runner=None, sleep=None, out=No
     ctx = Ctx(dict(os.environ if env is None else env), transport or urllib_transport, runner or default_runner,
               sleep or time.sleep, con, dry_run=getattr(args, "dry_run", False))
     try:
+        for attr, what in (("machine", "machine name"), ("ssh", "ssh host"), ("from_", "tunnel name")):
+            if getattr(args, attr, None) is not None:
+                valid_name(getattr(args, attr), what)
         return COMMANDS[args.cmd](ctx, args)
     except Die as e:
         print(con.redact(f"cf-tunnel: {e}"), file=con.err)

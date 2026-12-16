@@ -421,7 +421,7 @@ class TokenTests(Base):
 # ── route / unroute: invariants 1 and 2 ──────────────────────────────────────
 
 
-class RouteTests(Base):
+class RouteBase(Base):
     def setUp(self):
         super().setUp()
         self.tun = self.cf.add_tunnel("studio", ingress=[
@@ -469,6 +469,7 @@ class RouteTests(Base):
     def records(self, name):
         return [r for r in self.cf.dns.values() if r["name"] == name]
 
+class RouteTests(RouteBase):
     def test_route_happy_path(self):
         self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
         ingress = self.cf.configs[self.tun]["ingress"]
@@ -597,6 +598,99 @@ class RouteTests(Base):
     def test_unroute_dry_run_writes_nothing(self):
         self.assertEqual(self.run_cli("unroute", "studio", "old.pl4m.com", "--delete-access", "--dry-run"), 0)
         self.assertEqual(self.cf.writes, [])
+
+
+class ReviewFixTests(RouteBase):
+    """Findings from the PR #7 review."""
+
+    # (1) --delete-access must not strip Access off a name that still resolves.
+    def test_delete_access_kept_while_other_tunnel_record_remains(self):
+        aid = next(a for a, app in self.cf.apps.items() if app["domain"] == "hosty.pl4m.com")
+        self.assertEqual(self.run_cli("unroute", "studio", "hosty.pl4m.com", "--delete-access"), 0, self.output)
+        self.assertIn(aid, self.cf.apps)
+        self.assertIn("would leave it public", self.err.getvalue())
+
+    def test_delete_access_kept_while_non_tunnel_record_remains(self):
+        aid = self.cf.add_app("www.pl4m.com", [{"id": "p", "reusable": True}])
+        self.assertEqual(self.run_cli("unroute", "studio", "www.pl4m.com", "--delete-access"), 0, self.output)
+        self.assertIn(aid, self.cf.apps)
+
+    def test_delete_access_kept_if_dns_delete_did_not_take(self):
+        aid = self.cf.add_app("old.pl4m.com", [{"id": "p", "reusable": True}])
+        real = self.cf.route
+
+        def sticky(method, path, q, data):  # the API "succeeds" but the record survives
+            if method == "DELETE" and "/dns_records/" in path:
+                return {"id": path.rsplit("/", 1)[-1]}
+            return real(method, path, q, data)
+
+        self.cf.route = sticky
+        self.assertEqual(self.run_cli("unroute", "studio", "old.pl4m.com", "--delete-access"), 0, self.output)
+        self.assertIn(aid, self.cf.apps)
+
+    def test_delete_access_still_works_once_dns_is_gone(self):
+        aid = self.cf.add_app("old.pl4m.com", [{"id": "p", "reusable": True}])
+        self.assertEqual(self.run_cli("unroute", "studio", "old.pl4m.com", "--delete-access"), 0, self.output)
+        self.assertNotIn(aid, self.cf.apps)
+
+    # (2) names that ssh would parse as options.
+    def test_option_like_machine_name_rejected_before_ssh(self):
+        for argv in (["add", "--", "-oProxyCommand=touch /tmp/pwned"],
+                     ["add", "studio", "--ssh=-oProxyCommand=touch /tmp/pwned"],
+                     ["rm", "studio", "--ssh=-oProxyCommand=x"],
+                     ["add", "bad name"], ["add", "a;b"], ["migrate", "studio", "--from=-x"]):
+            self.m.calls.clear()
+            self.assertEqual(self.run_cli(*argv), 1, argv)
+            self.assertIn("invalid", self.err.getvalue())
+            self.assertEqual(self.m.calls, [], argv)
+        self.assertEqual(self.cf.writes, [])
+
+    def test_ssh_destination_follows_double_dash(self):
+        self.m = FakeMachine(self.cf, os_="Linux")
+        self.m.connect_tunnel = lambda: self.tid("trl-fedora")
+        self.assertEqual(self.run_cli("add", "trl-fedora", "--ssh", "trl-fedora.tail1234.ts.net"), 0, self.output)
+        for argv, _, _ in self.m.calls:
+            if argv[0] == "ssh":
+                i = argv.index("trl-fedora.tail1234.ts.net")
+                self.assertEqual(argv[i - 1], "--")
+                self.assertEqual(i, len(argv) - 2)
+
+    # (3) unroute matches route: path-scoped rules stay unless --all-paths.
+    def test_unroute_keeps_path_rules_by_default(self):
+        path_rule = {"hostname": "old.pl4m.com", "path": "^/api", "service": "http://127.0.0.1:4000"}
+        self.cf.configs[self.tun]["ingress"].insert(0, path_rule)
+        self.assertEqual(self.run_cli("unroute", "studio", "old.pl4m.com"), 0, self.output)
+        self.assertEqual(self.cf.configs[self.tun]["ingress"], [path_rule, {"service": "http_status:404"}])
+        self.assertIn("--all-paths", self.err.getvalue())
+        self.assertEqual(self.run_cli("unroute", "studio", "old.pl4m.com", "--all-paths"), 0, self.output)
+        self.assertEqual(self.cf.configs[self.tun]["ingress"], [{"service": "http_status:404"}])
+
+    # (4) every write, rollback included, goes through CF.mutate.
+    def test_every_write_goes_through_mutate(self):
+        depth = {"n": 0}
+        real_call, real_mutate = cft.CF.call, cft.CF.mutate
+
+        def call(api, method, path, body=None, params=None):
+            if method != "GET":
+                self.assertGreater(depth["n"], 0, f"{method} {path} bypassed mutate()")
+            return real_call(api, method, path, body, params)
+
+        def mutate(api, *a, **kw):
+            depth["n"] += 1
+            try:
+                return real_mutate(api, *a, **kw)
+            finally:
+                depth["n"] -= 1
+
+        self.addCleanup(setattr, cft.CF, "call", real_call)
+        self.addCleanup(setattr, cft.CF, "mutate", real_mutate)
+        cft.CF.call, cft.CF.mutate = call, mutate
+        self.m.curl = "HTTP/2 200\r\n\r\n"
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 1)       # rollback: DELETE
+        self.assertEqual(self.run_cli("route", "studio", "hosty.pl4m.com", "8080", "--replace"), 1)  # PATCH back
+        self.assertTrue(any(m == "PATCH" for m, _, _ in self.cf.writes))
+        self.assertEqual(self.run_cli("unroute", "studio", "old.pl4m.com", "--delete-access"), 0, self.output)
+        self.assertEqual(self.run_cli("rm", "studio", "--force"), 0, self.output)
 
 
 # ── rm / ls / migrate ────────────────────────────────────────────────────────

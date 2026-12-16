@@ -70,7 +70,9 @@ cf-tunnel ls
 ```
 
 `unroute` deletes the CNAME only if it points at that machine's tunnel. It keeps
-the Access app unless you pass `--delete-access`. `rm` refuses while any hostname
+the Access app unless you pass `--delete-access`, and keeps it even then while any
+DNS record for the name remains. Like `route`, it removes only the rule without a
+path; `--all-paths` removes the path-scoped rules too. `rm` refuses while any hostname
 still routes to the tunnel, unless you pass `--force`. Even with `--force`, it
 leaves DNS records and Access apps alone.
 

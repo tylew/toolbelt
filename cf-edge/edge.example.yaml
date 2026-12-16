@@ -1,0 +1,28 @@
+# cf-edge template. Copy to edge.yaml (gitignored) and fill in.
+#
+# Ownership: cf-edge only ever changes what is declared here (tunnels by name,
+# DNS records and client-cert associations by hostname) plus the one WAF rule
+# described "cf-edge-mtls". Anything else in the zone (the pl4m.com marketing
+# site, hosty, other tunnels) is reported by `plan` and never touched.
+
+account_id: 0123456789abcdef0123456789abcdef
+zone: pl4m.com
+
+machines:
+  # One remotely-managed tunnel per machine. The tunnel name defaults to the
+  # machine name; set `tunnel:` to adopt an existing remotely-managed tunnel.
+  studio:                       # this Mac
+    services:
+      # auth: access       Cloudflare Access login only
+      #       cert+access  client cert required AND Access login
+      #       cert         client cert only; Access app is REMOVED (no login fallback)
+      # Origins should be loopback (127.0.0.1); anything else gets a warning.
+      - { hostname: hermes.pl4m.com, origin: http://127.0.0.1:9120, auth: access }
+      - { hostname: my.pl4m.com,     origin: http://127.0.0.1:8444, auth: access }
+      - { hostname: a2a.pl4m.com,    origin: http://127.0.0.1:9900, auth: access }
+  voltus:
+    services:
+      - { hostname: voltus.pl4m.com, origin: http://127.0.0.1:8080, auth: cert+access }
+
+# Devices that get a Cloudflare-issued client certificate (`cf-edge device enroll NAME`).
+devices: [tyler-iphone, tyler-ipad, tylers-macbook-pro-2, VOLTUS-MAC-MHG44PY22T, trl-fedora]

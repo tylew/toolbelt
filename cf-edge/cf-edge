@@ -1,0 +1,819 @@
+#!/usr/bin/env python3
+"""cf-edge — put Tyler's machines on Cloudflare from one declarative file.
+
+  cf-edge plan                          diff edge.yaml against the live account (GETs only)
+  cf-edge apply [--dry-run]             make the account match edge.yaml
+  cf-edge machine install NAME [--dry-run]
+  cf-edge device enroll NAME [--dry-run]
+  cf-edge device revoke NAME [--dry-run]
+
+Python 3 stdlib only (plus the `openssl` CLI for device keys). See README.md.
+
+Ownership rule: cf-edge only changes what edge.yaml declares (tunnels by name,
+DNS records and client-cert associations by hostname, Access apps covering
+exactly one `auth: cert` hostname) plus the single WAF rule described
+"cf-edge-mtls". Everything else in the account is reported, never changed.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import plistlib
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import textwrap
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
+
+API = "https://api.cloudflare.com/client/v4"
+HERE = Path(__file__).resolve().parent
+WAF_RULE = "cf-edge-mtls"
+WAF_PHASE = "http_request_firewall_custom"
+AUTH_MODES = ("access", "cert+access", "cert")
+LAUNCHD_LABEL = "ai.hermes.cloudflared"
+SYSTEMD_UNIT = "cf-edge-cloudflared.service"
+DNS_COMMENT = "managed by cf-edge"
+
+
+class CfEdgeError(Exception):
+    pass
+
+
+class NotFound(CfEdgeError):
+    pass
+
+
+# ── Minimal YAML subset ─────────────────────────────────────────────────────
+# Enough for edge.yaml: block maps and lists, `- key: v` items, flow
+# `{ a: b }` / `[a, b]`, quoted or plain scalars, comments. No anchors, no
+# multi-line strings. Kept here so the tool needs nothing beyond python3.
+
+_KEY = re.compile(r"""^("[^"]*"|'[^']*'|[A-Za-z0-9_][A-Za-z0-9_.+\-]*)\s*:(?:\s+(.*))?$""")
+
+
+def _strip_comment(line):
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"" and (i == 0 or line[i - 1] in " \t:{[,-"):
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
+def _scalar(s):
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+        return s[1:-1]
+    if s in ("", "~", "null"):
+        return None
+    if s in ("true", "false"):
+        return s == "true"
+    if re.fullmatch(r"-?[1-9]\d*|0", s):
+        return int(s)
+    return s
+
+
+class _Flow:
+    def __init__(self, s, line):
+        self.s, self.i, self.line = s, 0, line
+
+    def fail(self, msg):
+        raise CfEdgeError(f"edge.yaml line {self.line}: {msg}")
+
+    def peek(self):
+        while self.i < len(self.s) and self.s[self.i] in " \t":
+            self.i += 1
+        return self.s[self.i:self.i + 1]
+
+    def token(self, stops):
+        c = self.peek()
+        if c in ("'", '"'):
+            j = self.s.find(c, self.i + 1)
+            if j < 0:
+                self.fail("unterminated quote")
+            raw, self.i = self.s[self.i:j + 1], j + 1
+            return raw
+        j = self.i
+        while j < len(self.s) and self.s[j] not in stops:
+            j += 1
+        raw, self.i = self.s[self.i:j], j
+        return raw
+
+    def expect(self, ch):
+        if self.peek() != ch:
+            self.fail(f"expected '{ch}'")
+        self.i += 1
+
+    def value(self):
+        c = self.peek()
+        if c == "{":
+            return self.mapping()
+        if c == "[":
+            return self.seq()
+        return _scalar(self.token(",]}"))
+
+    def mapping(self):
+        self.expect("{")
+        out = {}
+        while self.peek() != "}":
+            key = str(_scalar(self.token(":}")))
+            self.expect(":")
+            if key in out:
+                self.fail(f"duplicate key {key!r}")
+            out[key] = self.value()
+            if self.peek() != ",":
+                break
+            self.i += 1
+        self.expect("}")
+        return out
+
+    def seq(self):
+        self.expect("[")
+        out = []
+        while self.peek() != "]":
+            out.append(self.value())
+            if self.peek() != ",":
+                break
+            self.i += 1
+        self.expect("]")
+        return out
+
+
+def _inline(text, line):
+    if text[:1] in "{[":
+        f = _Flow(text, line)
+        v = f.value()
+        if f.peek():
+            f.fail("trailing characters")
+        return v
+    return _scalar(text)
+
+
+def _is_item(s):
+    return s == "-" or s.startswith("- ")
+
+
+def _block(lines, i, ind):
+    return _seq(lines, i, ind) if _is_item(lines[i][1]) else _map(lines, i, ind)
+
+
+def _child(lines, i, ind):
+    if i < len(lines) and lines[i][0] > ind:
+        return _block(lines, i, lines[i][0])
+    return None, i
+
+
+def _seq(lines, i, ind):
+    out = []
+    while i < len(lines) and lines[i][0] == ind and _is_item(lines[i][1]):
+        text, n = lines[i][1], lines[i][2]
+        rest = text[1:].strip()
+        if not rest:
+            v, i = _child(lines, i + 1, ind)
+        elif rest[0] not in "{[" and _KEY.match(rest):
+            # "- key: v" opens a mapping whose keys sit at the column of "key".
+            lines[i] = [ind + len(text) - len(rest), rest, n]
+            v, i = _map(lines, i, lines[i][0])
+        else:
+            v, i = _inline(rest, n), i + 1
+        out.append(v)
+    return out, i
+
+
+def _map(lines, i, ind):
+    out = {}
+    while i < len(lines) and lines[i][0] == ind and not _is_item(lines[i][1]):
+        text, n = lines[i][1], lines[i][2]
+        m = _KEY.match(text)
+        if not m:
+            raise CfEdgeError(f"edge.yaml line {n}: expected 'key: value'")
+        key, rest = str(_scalar(m.group(1))), (m.group(2) or "").strip()
+        if key in out:
+            raise CfEdgeError(f"edge.yaml line {n}: duplicate key {key!r}")
+        if rest:
+            out[key], i = _inline(rest, n), i + 1
+        elif i + 1 < len(lines) and lines[i + 1][0] == ind and _is_item(lines[i + 1][1]):
+            out[key], i = _seq(lines, i + 1, ind)
+        else:
+            out[key], i = _child(lines, i + 1, ind)
+    if i < len(lines) and lines[i][0] > ind:
+        raise CfEdgeError(f"edge.yaml line {lines[i][2]}: unexpected indentation")
+    return out, i
+
+
+def parse_yaml(text):
+    lines = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        if "\t" in raw[:len(raw) - len(raw.lstrip())]:
+            raise CfEdgeError(f"edge.yaml line {n}: indent with spaces, not tabs")
+        s = _strip_comment(raw)
+        if s.strip():
+            lines.append([len(s) - len(s.lstrip()), s.strip(), n])
+    if not lines:
+        return {}
+    value, i = _block(lines, 0, lines[0][0])
+    if i != len(lines):
+        raise CfEdgeError(f"edge.yaml line {lines[i][2]}: unexpected indentation")
+    return value
+
+
+# ── Config ──────────────────────────────────────────────────────────────────
+
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def load_config(path):
+    p = Path(path)
+    if not p.is_file():
+        raise CfEdgeError(f"{p} not found; copy edge.example.yaml to edge.yaml and fill it in")
+    raw = parse_yaml(p.read_text())
+    if not isinstance(raw, dict):
+        raise CfEdgeError("edge.yaml: top level must be a mapping")
+    for k in ("account_id", "zone"):
+        if not raw.get(k):
+            raise CfEdgeError(f"edge.yaml: '{k}' is required")
+    zone = str(raw["zone"]).lower()
+    cfg = {"account_id": str(raw["account_id"]), "zone": zone, "machines": {}, "devices": []}
+    seen = {}
+    for m, spec in (raw.get("machines") or {}).items():
+        if not _NAME.match(m):
+            raise CfEdgeError(f"edge.yaml: bad machine name {m!r}")
+        spec = spec or {}
+        services = []
+        for s in spec.get("services") or []:
+            if not isinstance(s, dict) or not s.get("hostname") or not s.get("origin"):
+                raise CfEdgeError(f"edge.yaml: {m}: each service needs hostname and origin")
+            host = str(s["hostname"]).lower()
+            auth = s.get("auth", "access")
+            if auth not in AUTH_MODES:
+                raise CfEdgeError(f"edge.yaml: {host}: auth must be one of {', '.join(AUTH_MODES)}")
+            if host != zone and not host.endswith("." + zone):
+                raise CfEdgeError(f"edge.yaml: {host} is not in zone {zone}")
+            if host in seen:
+                raise CfEdgeError(f"edge.yaml: {host} is declared twice ({seen[host]} and {m})")
+            seen[host] = m
+            services.append({"hostname": host, "origin": str(s["origin"]), "auth": auth})
+        cfg["machines"][m] = {"tunnel": str(spec.get("tunnel") or m), "services": services}
+    for d in raw.get("devices") or []:
+        d = str(d)
+        if not _NAME.match(d) or d in cfg["devices"]:
+            raise CfEdgeError(f"edge.yaml: bad or duplicate device name {d!r}")
+        cfg["devices"].append(d)
+    return cfg
+
+
+def services(cfg):
+    """{hostname: service dict with 'machine' added}"""
+    return {s["hostname"]: dict(s, machine=m)
+            for m, spec in cfg["machines"].items() for s in spec["services"]}
+
+
+def config_warnings(cfg):
+    out = []
+    for host, s in services(cfg).items():
+        h = urllib.parse.urlsplit(s["origin"]).hostname or ""
+        if h == "0.0.0.0" or h == "::":
+            out.append(f"{host}: origin {s['origin']} binds every interface; use 127.0.0.1")
+        elif h != "localhost":
+            try:
+                loop = ipaddress.ip_address(h).is_loopback
+            except ValueError:
+                loop = False
+            if not loop:
+                out.append(f"{host}: origin {s['origin']} is not loopback; anything that can reach it bypasses Cloudflare")
+        if s["auth"] == "cert":
+            out.append("!" * 72 + f"\n  !! {host} is `auth: cert`: its Access app is REMOVED. There is NO login"
+                       "\n  !! fallback; a valid client certificate is the only thing in front of it.\n  " + "!" * 72)
+    return out
+
+
+# ── Cloudflare API ──────────────────────────────────────────────────────────
+
+def urllib_transport(method, url, headers, data):
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+class Api:
+    """mode: 'plan' (print summaries), 'dry-run' (print exact requests) or 'live'.
+    Reads always go to the API; in plan/dry-run, writes are only printed."""
+
+    def __init__(self, token, mode="live", transport=None, out=None):
+        self.token, self.mode = token, mode
+        self.transport = transport or urllib_transport
+        self.out = out or sys.stdout
+        self.writes = 0
+
+    def _call(self, method, path, params=None, body=None):
+        url = API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        data = json.dumps(body).encode() if body is not None else None
+        status, raw = self.transport(method, url, headers, data)
+        try:
+            doc = json.loads(raw or b"{}")
+        except ValueError:
+            doc = {}
+        if status == 404:
+            raise NotFound(f"{method} {path}: not found")
+        if status >= 400 or not doc.get("success"):
+            errs = "; ".join(f"{e.get('code')}: {e.get('message')}" for e in doc.get("errors") or [])
+            raise CfEdgeError(f"{method} {path}: {errs or f'HTTP {status}'}")
+        return doc
+
+    def get(self, path, params=None):
+        return self._call("GET", path, params)["result"]
+
+    def get_all(self, path, params=None):
+        out, page = [], 1
+        while True:
+            doc = self._call("GET", path, {**(params or {}), "page": page, "per_page": 50})
+            out += doc.get("result") or []
+            if page >= int((doc.get("result_info") or {}).get("total_pages") or 1):
+                return out
+            page += 1
+
+    def write(self, method, path, body, summary, placeholder=None):
+        self.writes += 1
+        print(f"  {summary}", file=self.out)
+        if self.mode == "live":
+            return self._call(method, path, body=body)["result"]
+        if self.mode == "dry-run":
+            print(f"      {method} {API}{path}", file=self.out)
+            if body is not None:
+                print(textwrap.indent(json.dumps(body, indent=2), "      "), file=self.out)
+        return placeholder
+
+
+def load_token(env):
+    tok = env.get("CLOUDFLARE_API_TOKEN")
+    if tok:
+        return tok
+    # Fall back to the toolbelt secrets file (references/managing-secrets.md) so
+    # cf-edge works from a shell that didn't source ~/.zshenv.
+    base = env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME", ""), ".config")
+    f = Path(env.get("TOOLBELT_SECRETS_ENV") or os.path.join(base, "toolbelt", "secrets.env"))
+    if f.is_file():
+        for line in f.read_text().splitlines():
+            if line.startswith("CLOUDFLARE_API_TOKEN="):
+                try:
+                    v = shlex.split(line.split("=", 1)[1])
+                except ValueError:
+                    v = []
+                if v and v[0]:
+                    return v[0]
+    raise CfEdgeError("CLOUDFLARE_API_TOKEN is not set. Run `store-secret CLOUDFLARE_API_TOKEN` "
+                      "(references/managing-secrets.md) and open a new shell.")
+
+
+def zone_id(cfg, api):
+    zones = api.get("/zones", {"name": cfg["zone"]})
+    if not zones:
+        raise CfEdgeError(f"zone {cfg['zone']} is not visible to this token")
+    return zones[0]["id"]
+
+
+def is_remote(t):
+    return bool(t.get("remote_config")) or t.get("config_src") == "cloudflare"
+
+
+def app_domains(app):
+    ds = set(app.get("self_hosted_domains") or [])
+    if app.get("domain"):
+        ds.add(app["domain"])
+    for d in app.get("destinations") or []:
+        if d.get("type", "public") == "public" and d.get("uri"):
+            ds.add(d["uri"])
+    return {d.lower().rstrip("/") for d in ds}
+
+
+def app_covers(app, host):
+    return any(d == host or (d.startswith("*.") and host.endswith(d[1:])) for d in app_domains(app))
+
+
+def waf_expression(hosts):
+    hs = " ".join(json.dumps(h) for h in sorted(hosts))
+    return (f"(http.host in {{{hs}}} and "
+            f"(not cf.tls_client_auth.cert_verified or cf.tls_client_auth.cert_revoked))")
+
+
+def _ingress_key(rules):
+    return [(r.get("hostname"), r.get("service")) for r in rules or []]
+
+
+# ── plan / apply ────────────────────────────────────────────────────────────
+
+def fetch_live(cfg, api):
+    a = cfg["account_id"]
+    z = zone_id(cfg, api)
+    live = {"zone_id": z,
+            "tunnels": api.get_all(f"/accounts/{a}/cfd_tunnel", {"is_deleted": "false"}),
+            "dns": api.get_all(f"/zones/{z}/dns_records"),
+            "assoc": (api.get(f"/zones/{z}/certificate_authorities/hostname_associations") or {}).get("hostnames") or [],
+            "apps": api.get_all(f"/accounts/{a}/access/apps"),
+            "certs": api.get_all(f"/zones/{z}/client_certificates", {"status": "active"}),
+            "configs": {}}
+    try:
+        live["ruleset"] = api.get(f"/zones/{z}/rulesets/phases/{WAF_PHASE}/entrypoint")
+    except NotFound:
+        live["ruleset"] = None
+    by_name = {t["name"]: t for t in live["tunnels"]}
+    for m, spec in cfg["machines"].items():
+        t = by_name.get(spec["tunnel"])
+        if t and is_remote(t):
+            cur = api.get(f"/accounts/{a}/cfd_tunnel/{t['id']}/configurations") or {}
+            live["configs"][m] = cur.get("config") or {}
+    return live
+
+
+def preflight(cfg, live):
+    """Problems that make apply unsafe. Any error stops apply before it writes."""
+    errors, warnings = [], []
+    hosts = services(cfg)
+    by_name = {t["name"]: t for t in live["tunnels"]}
+    for m, spec in cfg["machines"].items():
+        t = by_name.get(spec["tunnel"])
+        if t and not is_remote(t):
+            errors.append(f"tunnel {spec['tunnel']} ({m}) is locally managed; migrate it first (README: Migrating)")
+    for h, s in hosts.items():
+        if "access" in s["auth"] and not any(app_covers(app, h) for app in live["apps"]):
+            errors.append(f"{h}: auth {s['auth']} but no Access application covers it. Create the Access app "
+                          "first; cf-edge never publishes an access-gated hostname without one")
+        for r in live["dns"]:
+            if r["name"].lower() == h and r["type"] != "CNAME":
+                errors.append(f"{h}: existing {r['type']} record {r['id']} is in the way; "
+                              "remove it by hand (cf-edge only manages CNAMEs)")
+        if s["auth"] == "cert":
+            for app in live["apps"]:
+                if app_covers(app, h) and app_domains(app) != {h}:
+                    warnings.append(f"{h}: Access app {app.get('name')!r} also covers other domains, "
+                                    "so cf-edge leaves it alone and Access still applies")
+    return errors, warnings
+
+
+def undeclared(cfg, live):
+    hosts = services(cfg)
+    names = {s["tunnel"] for s in cfg["machines"].values()}
+    out = [f"tunnel {t['name']} ({t['id'][:8]})" for t in live["tunnels"] if t["name"] not in names]
+    out += [f"dns {r['type']} {r['name']} -> {r['content']}" for r in live["dns"]
+            if r["name"].lower() not in hosts and str(r.get("content", "")).endswith(".cfargotunnel.com")]
+    out += [f"client-cert hostname {h}" for h in live["assoc"] if h.lower() not in hosts]
+    for r in (live["ruleset"] or {}).get("rules") or []:
+        if r.get("description") != WAF_RULE:
+            out.append(f"waf rule {r.get('description') or r.get('id')!r}")
+    out += [f"client certificate {c['id'][:8]} CN={c.get('common_name')}" for c in live["certs"]
+            if c.get("common_name") not in cfg["devices"]]
+    return out
+
+
+def reconcile(cfg, live, api):
+    """Issue every write needed to make the account match cfg, gates first:
+    tunnels → client-cert associations → WAF rule → DNS → Access removals.
+    Requiring a cert before DNS goes live and before Access comes off means a
+    hostname is never briefly public."""
+    a, z = cfg["account_id"], live["zone_id"]
+    hosts = services(cfg)
+    cert_hosts = sorted(h for h, s in hosts.items() if s["auth"] != "access")
+    by_name = {t["name"]: t for t in live["tunnels"]}
+
+    tunnel_ids = {}
+    for m, spec in cfg["machines"].items():
+        name = spec["tunnel"]
+        t = by_name.get(name)
+        if t:
+            tid = t["id"]
+        else:
+            tid = api.write("POST", f"/accounts/{a}/cfd_tunnel", {"name": name, "config_src": "cloudflare"},
+                            f"+ tunnel {name} (remotely managed)", placeholder={"id": f"<{name}-tunnel-id>"})["id"]
+        tunnel_ids[m] = tid
+        ingress = [{"hostname": s["hostname"], "service": s["origin"]} for s in spec["services"]]
+        ingress.append({"service": "http_status:404"})
+        cur = live["configs"].get(m) or {}
+        if _ingress_key(cur.get("ingress")) != _ingress_key(ingress):
+            new = dict(cur, ingress=ingress)
+            api.write("PUT", f"/accounts/{a}/cfd_tunnel/{tid}/configurations", {"config": new},
+                      f"~ tunnel {name} ingress: " + ", ".join(f"{r.get('hostname', '*')}->{r['service']}" for r in ingress))
+
+    # Hostname associations: the API replaces the whole list, so undeclared
+    # hostnames that are already there get sent back unchanged.
+    have = {h.lower() for h in live["assoc"]}
+    want = {h for h in have if h not in hosts} | set(cert_hosts)
+    if want != have:
+        diff = [f"+{h}" for h in sorted(want - have)] + [f"-{h}" for h in sorted(have - want)]
+        api.write("PUT", f"/zones/{z}/certificate_authorities/hostname_associations",
+                  {"hostnames": sorted(want)}, "~ client-cert hostnames: " + " ".join(diff))
+
+    rs = live["ruleset"]
+    ours = [r for r in (rs or {}).get("rules") or [] if r.get("description") == WAF_RULE]
+    rule = {"description": WAF_RULE, "expression": waf_expression(cert_hosts), "action": "block", "enabled": True}
+    if cert_hosts:
+        if rs is None:
+            api.write("PUT", f"/zones/{z}/rulesets/phases/{WAF_PHASE}/entrypoint", {"rules": [rule]},
+                      f"+ waf rule {WAF_RULE}: {rule['expression']}")
+        elif not ours:
+            api.write("POST", f"/zones/{z}/rulesets/{rs['id']}/rules", rule,
+                      f"+ waf rule {WAF_RULE}: {rule['expression']}")
+        elif any(ours[0].get(k) != v for k, v in rule.items()):
+            api.write("PATCH", f"/zones/{z}/rulesets/{rs['id']}/rules/{ours[0]['id']}", rule,
+                      f"~ waf rule {WAF_RULE}: {rule['expression']}")
+        stale = ours[1:]
+    else:
+        stale = ours
+    for r in stale:
+        api.write("DELETE", f"/zones/{z}/rulesets/{rs['id']}/rules/{r['id']}", None, f"- waf rule {WAF_RULE} ({r['id']})")
+
+    for h, s in hosts.items():
+        target = f"{tunnel_ids[s['machine']]}.cfargotunnel.com"
+        recs = [r for r in live["dns"] if r["name"].lower() == h and r["type"] == "CNAME"]
+        body = {"type": "CNAME", "name": h, "content": target, "proxied": True, "comment": DNS_COMMENT}
+        if not recs:
+            api.write("POST", f"/zones/{z}/dns_records", body, f"+ dns CNAME {h} -> {target} (proxied)")
+        elif recs[0]["content"] != target or not recs[0].get("proxied"):
+            api.write("PATCH", f"/zones/{z}/dns_records/{recs[0]['id']}", body, f"~ dns CNAME {h} -> {target} (proxied)")
+
+    for h, s in hosts.items():
+        if s["auth"] != "cert":
+            continue
+        for app in live["apps"]:
+            if app_domains(app) == {h}:
+                api.write("DELETE", f"/accounts/{a}/access/apps/{app['id']}", None,
+                          f"- access app {app.get('name')!r} ({h}), auth: cert")
+
+
+def cmd_plan_apply(cfg, api, out):
+    print(f"cf-edge {'plan' if api.mode == 'plan' else 'apply'}: zone {cfg['zone']}", file=out)
+    live = fetch_live(cfg, api)
+    errors, warnings = preflight(cfg, live)
+    for w in config_warnings(cfg) + warnings:
+        print(f"WARNING: {w}", file=out)
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=out)
+    else:
+        print("Changes:", file=out)
+        reconcile(cfg, live, api)
+        if not api.writes:
+            print("  (none)", file=out)
+    extra = undeclared(cfg, live)
+    if extra:
+        print("Not declared in edge.yaml (reported only, never changed):", file=out)
+        for x in extra:
+            print(f"  {x}", file=out)
+    missing = [d for d in cfg["devices"] if not any(c.get("common_name") == d for c in live["certs"])]
+    if missing:
+        print("Devices without an active certificate: " + ", ".join(missing), file=out)
+    if errors:
+        raise CfEdgeError(f"{len(errors)} error(s); nothing was changed")
+
+
+# ── machine install ─────────────────────────────────────────────────────────
+
+def render(template, **values):
+    text = (HERE / "templates" / template).read_text()
+    for k, v in values.items():
+        text = text.replace(f"@{k}@", v)
+    return text
+
+
+def write_private(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def cmd_machine_install(cfg, api, name, os_name, home, runner, out):
+    spec = cfg["machines"].get(name)
+    if not spec:
+        raise CfEdgeError(f"machine {name!r} is not declared in edge.yaml")
+    a = cfg["account_id"]
+    tuns = [t for t in api.get_all(f"/accounts/{a}/cfd_tunnel", {"is_deleted": "false", "name": spec["tunnel"]})
+            if t["name"] == spec["tunnel"]]
+    if not tuns:
+        raise CfEdgeError(f"tunnel {spec['tunnel']} does not exist yet; run `cf-edge apply` first")
+    if not is_remote(tuns[0]):
+        raise CfEdgeError(f"tunnel {spec['tunnel']} is locally managed; migrate it first (README: Migrating)")
+    tid = tuns[0]["id"]
+    token_file = home / ".config" / "cf-edge" / f"{name}.token"
+    cloudflared = shutil.which("cloudflared") or (
+        "/opt/homebrew/bin/cloudflared" if os_name == "macos" else "/usr/bin/cloudflared")
+    if os_name == "macos":
+        unit = home / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+        log_dir = home / "Library" / "Logs" / "cf-edge"
+        text = render("launchd.plist", LABEL=LAUNCHD_LABEL, CLOUDFLARED=xml_escape(cloudflared),
+                      TOKEN_FILE=xml_escape(str(token_file)), LOG_DIR=xml_escape(str(log_dir)))
+        domain = f"gui/{os.getuid()}"
+        cmds = [(["launchctl", "bootout", f"{domain}/{LAUNCHD_LABEL}"], False),
+                (["launchctl", "bootstrap", domain, str(unit)], True)]
+    else:
+        unit = home / ".config" / "systemd" / "user" / SYSTEMD_UNIT
+        log_dir = None
+        text = render("cloudflared.service", MACHINE=name, CLOUDFLARED=cloudflared, TOKEN_FILE=str(token_file))
+        cmds = [(["systemctl", "--user", "daemon-reload"], True),
+                (["systemctl", "--user", "enable", SYSTEMD_UNIT], True),
+                (["systemctl", "--user", "restart", SYSTEMD_UNIT], True)]
+    token_path = f"/accounts/{a}/cfd_tunnel/{tid}/token"
+
+    if api.mode != "live":
+        print(f"GET {API}{token_path}\n  -> token written to {token_file} (mode 600, never printed)", file=out)
+        print(f"write {unit}:", file=out)
+        print(textwrap.indent(text, "  "), file=out)
+        for c, _ in cmds:
+            print(f"run: {shlex.join(c)}", file=out)
+        return
+
+    helptext = runner([cloudflared, "tunnel", "run", "--help"], False)
+    if "--token-file" not in (getattr(helptext, "stdout", "") or ""):
+        raise CfEdgeError(f"{cloudflared} has no --token-file flag; upgrade cloudflared")
+    token = api.get(token_path)
+    if not isinstance(token, str) or not token:
+        raise CfEdgeError("tunnel token response was empty")
+    write_private(token_file, token)
+    if unit.exists() and unit.read_text() != text:
+        backup = unit.with_name(unit.name + ".cf-edge-backup")
+        shutil.copy2(unit, backup)
+        print(f"backed up existing {unit.name} to {backup}", file=out)
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(text)
+    if log_dir:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    for c, check in cmds:
+        runner(c, check)
+    print(f"installed {unit} for tunnel {spec['tunnel']}; token at {token_file} (mode 600)", file=out)
+    if os_name == "linux":
+        print("so it runs while you're logged out:  sudo loginctl enable-linger $USER", file=out)
+
+
+# ── devices ─────────────────────────────────────────────────────────────────
+
+def device_dir(name, env, home):
+    return Path(env.get("CF_EDGE_DEVICES") or home / ".config" / "cf-edge" / "devices") / name
+
+
+def _openssl(args, runner):
+    runner(["openssl"] + args, True)
+
+
+def cmd_device_enroll(cfg, api, name, env, home, runner, out, days=3650):
+    if name not in cfg["devices"]:
+        raise CfEdgeError(f"device {name!r} is not listed under devices: in edge.yaml")
+    d = device_dir(name, env, home)
+    if (d / "cert.json").exists():
+        raise CfEdgeError(f"{name} is already enrolled ({d}); `cf-edge device revoke {name}` first to re-enroll")
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(d, 0o700)
+    key, csr = d / "key.pem", d / "csr.pem"
+    # The key is generated here and never leaves this directory; only the CSR
+    # (public key + subject) is sent to Cloudflare.
+    if not key.exists():
+        old = os.umask(0o077)
+        try:
+            _openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key)], runner)
+        finally:
+            os.umask(old)
+    os.chmod(key, 0o600)
+    if not csr.exists():
+        _openssl(["req", "-new", "-key", str(key), "-subj", f"/CN={name}/O=cf-edge", "-out", str(csr)], runner)
+    z = zone_id(cfg, api)
+    res = api.write("POST", f"/zones/{z}/client_certificates", {"csr": csr.read_text(), "validity_days": days},
+                    f"+ client certificate for {name} ({days} days)")
+    if api.mode != "live":
+        print(f"(dry run: key and CSR are in {d}; nothing was sent)", file=out)
+        return
+    cert = d / "cert.pem"
+    cert.write_text(res["certificate"])
+    (d / "cert.json").write_text(json.dumps({"id": res["id"], "expires_on": res.get("expires_on")}, indent=2))
+
+    # PKCS#12 for iOS and browsers. Apple can't read OpenSSL 3's default
+    # (PBES2/AES-256 + SHA-256 MAC), so use the legacy PBE-SHA1-3DES + SHA-1 MAC.
+    pw = d / "p12.pass"
+    write_private(pw, secrets.token_urlsafe(18))
+    p12 = d / f"{name}.p12"
+    _openssl(["pkcs12", "-export", "-inkey", str(key), "-in", str(cert), "-name", f"cf-edge {name}",
+              "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1",
+              "-passout", f"file:{pw}", "-out", str(p12)], runner)
+    os.chmod(p12, 0o600)
+    ident = ".".join(reversed(cfg["zone"].split("."))) + f".cf-edge.{name}"
+    profile = {
+        "PayloadType": "Configuration", "PayloadVersion": 1, "PayloadIdentifier": ident,
+        "PayloadUUID": str(uuid.uuid4()).upper(), "PayloadDisplayName": f"cf-edge client certificate ({name})",
+        "PayloadContent": [{
+            "PayloadType": "com.apple.security.pkcs12", "PayloadVersion": 1,
+            "PayloadIdentifier": ident + ".p12", "PayloadUUID": str(uuid.uuid4()).upper(),
+            "PayloadDisplayName": f"cf-edge {name}", "PayloadCertificateFileName": p12.name,
+            "PayloadContent": p12.read_bytes(),
+        }],
+    }
+    mc = d / f"{name}.mobileconfig"
+    fd = os.open(mc, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        plistlib.dump(profile, f)
+    print(textwrap.dedent(f"""\
+        enrolled {name}: certificate {res['id']} (expires {res.get('expires_on', '?')})
+        files in {d}: key.pem cert.pem {p12.name} {mc.name}; p12 passphrase in p12.pass
+
+        macOS: import into the LOGIN keychain (not "Local Items" / iCloud):
+          security import {key} -k ~/Library/Keychains/login.keychain-db
+          security import {cert} -k ~/Library/Keychains/login.keychain-db
+        iOS/iPadOS: AirDrop {mc.name} to the device, then Settings > Profile Downloaded > Install.
+          It asks for the passphrase in p12.pass. Delete the copy from the device's Downloads afterwards.
+        Linux: curl --cert {cert} --key {key} https://<host>/
+          Chrome/Chromium: pk12util -d sql:$HOME/.pki/nssdb -i {p12} -w {pw}
+          Firefox: Settings > Certificates > Your Certificates > Import {p12.name}"""), file=out)
+
+
+def cmd_device_revoke(cfg, api, name, env, home, out):
+    z = zone_id(cfg, api)
+    ids = [c["id"] for c in api.get_all(f"/zones/{z}/client_certificates", {"status": "active"})
+           if c.get("common_name") == name]
+    d = device_dir(name, env, home)
+    meta = d / "cert.json"
+    if meta.exists():
+        lid = json.loads(meta.read_text()).get("id")
+        if lid and lid not in ids:
+            ids.append(lid)
+    if not ids:
+        raise CfEdgeError(f"no active client certificate for {name}")
+    for cid in ids:
+        api.write("DELETE", f"/zones/{z}/client_certificates/{cid}", None, f"- revoke client certificate {cid} ({name})")
+    if api.mode == "live" and d.exists():
+        shutil.rmtree(d)
+        print(f"removed local key material in {d}", file=out)
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────────
+
+def default_runner(cmd, check):
+    return subprocess.run(cmd, check=check, capture_output=True, text=True)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="cf-edge", description=__doc__.split("\n")[0])
+    p.add_argument("--config", help="path to edge.yaml (default: $CF_EDGE_CONFIG or next to this script)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("plan", help="show what apply would change (read-only)")
+    ap = sub.add_parser("apply", help="make the account match edge.yaml")
+    ap.add_argument("--dry-run", action="store_true", help="print the exact requests instead of sending them")
+    m = sub.add_parser("machine").add_subparsers(dest="sub", required=True)
+    mi = m.add_parser("install", help="install cloudflared for this machine's tunnel")
+    mi.add_argument("name")
+    mi.add_argument("--dry-run", action="store_true")
+    mi.add_argument("--os", choices=("macos", "linux"), default="macos" if sys.platform == "darwin" else "linux")
+    dv = sub.add_parser("device").add_subparsers(dest="sub", required=True)
+    de = dv.add_parser("enroll", help="issue a client certificate (key stays local)")
+    de.add_argument("name")
+    de.add_argument("--dry-run", action="store_true")
+    de.add_argument("--days", type=int, default=3650)
+    dr = dv.add_parser("revoke", help="revoke a device's client certificate")
+    dr.add_argument("name")
+    dr.add_argument("--dry-run", action="store_true")
+    return p
+
+
+def main(argv=None, transport=None, runner=None, env=None, out=None):
+    env = os.environ if env is None else env
+    out = out or sys.stdout
+    runner = runner or default_runner
+    args = build_parser().parse_args(argv)
+    home = Path(env.get("HOME") or Path.home())
+    try:
+        cfg = load_config(args.config or env.get("CF_EDGE_CONFIG") or HERE / "edge.yaml")
+        mode = "plan" if args.cmd == "plan" else ("dry-run" if args.dry_run else "live")
+        api = Api(load_token(env), mode, transport, out)
+        if args.cmd in ("plan", "apply"):
+            cmd_plan_apply(cfg, api, out)
+        elif args.cmd == "machine":
+            cmd_machine_install(cfg, api, args.name, args.os, home, runner, out)
+        elif args.sub == "enroll":
+            cmd_device_enroll(cfg, api, args.name, env, home, runner, out, args.days)
+        else:
+            cmd_device_revoke(cfg, api, args.name, env, home, out)
+    except subprocess.CalledProcessError as e:
+        print(f"cf-edge: {shlex.join(map(str, e.cmd))} failed: {(e.stderr or '').strip()}", file=sys.stderr)
+        return 1
+    except CfEdgeError as e:
+        print(f"cf-edge: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

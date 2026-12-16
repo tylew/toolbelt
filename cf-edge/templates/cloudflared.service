@@ -1,0 +1,16 @@
+# Written by `cf-edge machine install` (systemd --user unit).
+# The tunnel token is read from a mode-600 file via --token-file, so it never
+# appears in argv / `ps`. Run `sudo loginctl enable-linger $USER` so it keeps
+# running while you're logged out.
+[Unit]
+Description=cf-edge Cloudflare tunnel (@MACHINE@)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=@CLOUDFLARED@ tunnel --no-autoupdate run --token-file @TOKEN_FILE@
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

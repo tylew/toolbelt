@@ -7,3 +7,7 @@
 *.tmp
 *.swp
 *~
+
+# cf-edge: the real config is per-account and never committed
+cf-edge/edge.yaml
+__pycache__/

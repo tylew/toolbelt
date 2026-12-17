@@ -35,6 +35,9 @@ alias cd="z"
 # Source every *.zsh in the sibling functions/ dir, resolved relative to THIS
 # file (%x = file of the current line) so it works wherever the repo is cloned.
 for _fn in "${${(%):-%x}:A:h}/functions"/*.zsh(N); do
+  # secrets.zsh is already loaded from toolbelt-env.zsh (~/.zshenv) so the
+  # helpers exist in non-interactive shells too. Skip it to avoid re-sourcing.
+  [[ "${_fn:t}" == secrets.zsh ]] && continue
   source "$_fn"
 done
 unset _fn

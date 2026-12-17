@@ -6,7 +6,7 @@ Personal shell config. Assumes Homebrew on macOS.
 
 These are **fragments**, sourced from your real dotfiles — not replacements for them:
 
-- `toolbelt-env.zsh` — sourced from `~/.zshenv` (every shell); loads secrets from the Keychain.
+- `toolbelt-env.zsh` — sourced from `~/.zshenv` (every shell); loads secrets from `~/.config/toolbelt/secrets.env`.
 - `toolbelt.zsh` — sourced from `~/.zshrc` (interactive); paths, history, aliases, tool init, plugins.
 - `functions/` — shell functions; every `*.zsh` here is sourced by `toolbelt.zsh`.
 - `iterm2/` — iTerm2 preferences (`com.googlecode.iterm2.plist`). See below.
@@ -74,24 +74,24 @@ Components: `--deps` (Homebrew + Brewfile), `--shell` (zsh hooks), `--iterm`
 
 ## Secrets
 
-Secret *values* live in the macOS Keychain (never in this repo). The *list* of
-which to load lives in a per-machine manifest, `$TOOLBELT_SECRETS` (default
-`~/.config/toolbelt/secrets`) — also never committed. On shell startup
-`toolbelt-env.zsh` reads the manifest and exports each name from the Keychain
-(service name == env-var name); it works for scripts and non-interactive shells,
-not just terminals.
+Secrets live as `NAME='value'` lines in a per-machine file, `$TOOLBELT_SECRETS_ENV`
+(default `~/.config/toolbelt/secrets.env`), created mode 600 and never committed.
+On shell startup `toolbelt-env.zsh` sources it with `set -a`, so every name is
+exported to scripts and non-interactive shells (`ssh <cmd>`, cron, launchd, MCP
+servers), not just terminals.
 
-You don't edit the manifest by hand — the helpers in `functions/secrets.zsh`
-keep it in sync:
+You don't edit the file by hand — the helpers in `functions/secrets.zsh`
+maintain it, quoting values with zsh's `${(qq)}` so any byte round-trips:
 
 ```sh
-store-secret GITHUB_TOKEN ghp_xxx   # → Keychain + manifest + exported now
-list-secrets                        # what's registered
-delete-secret GITHUB_TOKEN          # remove from both
+store-secret GITHUB_TOKEN           # prompts with echo off, saves + exports now
+list-secrets                        # names only, never values
+delete-secret GITHUB_TOKEN          # remove it
 ```
 
 The install script installs **no** secrets — you add each once, and it
 auto-loads in every future shell. See
-[`secrets.example`](./secrets.example) for the manifest format and
-[`../references/macos-keychain-secrets.md`](../references/macos-keychain-secrets.md)
-for details.
+[`secrets.env.example`](./secrets.env.example) for the file format and
+[`../references/managing-secrets.md`](../references/managing-secrets.md)
+for details — including why this is a file and not the macOS Keychain, which
+cannot be read from an SSH session and so breaks on a headless machine.

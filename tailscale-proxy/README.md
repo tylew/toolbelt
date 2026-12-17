@@ -6,10 +6,10 @@ Runs a Tailscale node in Docker that forwards all incoming traffic to the host m
 
 Two variables drive `docker-compose.yml`:
 
-- **`TS_AUTHKEY`** *(secret)* — a Tailscale auth key. Store it in the Keychain once so it's exported into every shell (see the `managing-secrets` skill):
+- **`TS_AUTHKEY`** *(secret)* — a Tailscale auth key. Store it once so it's exported into every shell (see the `managing-secrets` skill). Use the no-value form so the key never lands in shell history or `argv`:
 
   ```sh
-  store-secret TS_AUTHKEY "tskey-auth-..."
+  store-secret TS_AUTHKEY
   ```
 
 - **`TS_HOSTNAME`** — the node's name on your tailnet (not secret, optional). Defaults to `TYLER WAS HERE` (Tailscale sanitizes it to `tyler-was-here`); override it inline at run time.
@@ -21,7 +21,7 @@ docker compose up -d                          # uses the default hostname
 TS_HOSTNAME=my-machine docker compose up -d   # or set your own
 ```
 
-`docker compose` reads `TS_AUTHKEY` from the environment (exported from the Keychain), so there's no `.env` file to manage. The node then appears on your tailnet under `TS_HOSTNAME`; SSH traffic is forwarded to the host's sshd.
+`docker compose` reads `TS_AUTHKEY` from the environment (exported by `~/.zshenv` from `~/.config/toolbelt/secrets.env`), so there's no per-project `.env` file to manage. The node then appears on your tailnet under `TS_HOSTNAME`; SSH traffic is forwarded to the host's sshd.
 
 ## Reaching another tailnet over SSH (SOCKS5 proxy)
 

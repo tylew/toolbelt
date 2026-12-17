@@ -18,5 +18,5 @@ git clone https://github.com/tylew/toolbelt && cd toolbelt && ./install.sh
 - [`tailscale-proxy/`](./tailscale-proxy) — Docker Compose setup that registers a machine on Tailscale as its own node, forwarding all traffic to the host. Useful for running alongside an existing host Tailscale instance (e.g. to expose a named node for SSH access).
 - [`configs/`](./configs) — Personal shell config (zsh). Assumes Homebrew on macOS.
 - [`references/`](./references) — Condensed how-to notes.
-  - [`macos-keychain-secrets.md`](./references/macos-keychain-secrets.md) — Store API keys/tokens in the macOS Keychain and load them into your shell.
+  - [`managing-secrets.md`](./references/managing-secrets.md) — Store API keys/tokens in a mode-600 env file and load them into every shell (works headless; the Keychain does not).
   - [`hermes-mcp.md`](./references/hermes-mcp.md) — Expose your Hermes install as an MCP server (`hermes mcp serve`) and wire it into an MCP client.

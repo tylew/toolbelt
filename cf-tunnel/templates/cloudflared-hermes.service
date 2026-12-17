@@ -1,0 +1,17 @@
+# Installed by toolbelt's cf-tunnel. Runs this machine's remotely-managed
+# Cloudflare tunnel. The token is read from a mode-600 file, never argv.
+[Unit]
+Description=Cloudflare tunnel (cf-tunnel, remotely managed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User={{USER}}
+ExecStart={{CLOUDFLARED}} tunnel --no-autoupdate run --token-file {{TOKEN_FILE}}
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

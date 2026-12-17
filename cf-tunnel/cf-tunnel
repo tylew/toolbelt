@@ -1,0 +1,982 @@
+#!/usr/bin/env python3
+"""cf-tunnel — hub-driven Cloudflare tunnel onboarding (python3 stdlib only).
+
+Model: ONE hub holds the Cloudflare API token (CLOUDFLARE_API_TOKEN, from the
+toolbelt secrets env file). Every machine, the hub included, runs ONE
+remotely-managed tunnel named after itself. A machine holds only its own tunnel
+token, in a mode-600 file read via `cloudflared tunnel run --token-file`.
+Cloudflare is the source of truth for hostname -> port; there is no local
+config.yml and no manifest in this repo.
+
+  cf-tunnel add     <machine> [--ssh HOST | --local]       onboard a machine
+  cf-tunnel route   <machine> <hostname> <port|url>         publish a hostname behind Access
+  cf-tunnel unroute <machine> <hostname> [--delete-access]  unpublish it
+  cf-tunnel rm      <machine> [--ssh HOST | --local]        uninstall + delete the tunnel
+  cf-tunnel ls                                              tunnels, status, hostnames
+  cf-tunnel migrate <machine> [--from OLD]                  print the migration runbook
+
+Every mutating command takes --dry-run (reads still happen; writes are printed).
+"""
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
+
+HERE = Path(__file__).resolve().parent
+TEMPLATES = HERE / "templates"
+API_BASE = "https://api.cloudflare.com/client/v4"
+
+LABEL = "ai.hermes.cloudflared"  # macOS LaunchAgent
+UNIT = "cloudflared-hermes.service"  # Linux systemd unit
+UNIT_PATH = f"/etc/systemd/system/{UNIT}"
+TOKEN_DIR = ".config/cloudflared-hermes"  # relative to the remote $HOME
+LEGACY_DAEMON = "/Library/LaunchDaemons/com.cloudflare.cloudflared.plist"
+DEFAULT_ZONE = "pl4m.com"
+DEFAULT_ACCESS_LIKE = "my.pl4m.com"
+# Never handed to a child process (ssh, curl, sh): the API token stays on the hub.
+API_TOKEN_VARS = ("CLOUDFLARE_API_TOKEN", "CF_API_TOKEN")
+
+
+class Die(Exception):
+    """Fatal, user-facing error. Exit code 1."""
+
+
+# ── output (with redaction as a backstop) ────────────────────────────────────
+
+
+class Console:
+    def __init__(self, out=None, err=None):
+        self.out = out or sys.stdout
+        self.err = err or sys.stderr
+        self.secrets = set()
+
+    def secret(self, value):
+        if value:
+            self.secrets.add(value)
+        return value
+
+    def redact(self, s):
+        s = str(s)
+        for v in self.secrets:
+            s = s.replace(v, "[REDACTED]")
+        return s
+
+    def print(self, msg=""):
+        print(self.redact(msg), file=self.out)
+
+    def step(self, msg):
+        self.print(f"==> {msg}")
+
+    def ok(self, msg):
+        self.print(f"  ✓ {msg}")
+
+    def dry(self, msg):
+        self.print(f"  [dry-run] would {msg}")
+
+    def warn(self, msg):
+        print(self.redact(f"cf-tunnel: warning: {msg}"), file=self.err)
+
+
+# ── Cloudflare API ───────────────────────────────────────────────────────────
+
+
+def urllib_transport(method, url, headers, body):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+class CF:
+    def __init__(self, ctx, token, account):
+        self.ctx = ctx
+        self.token = token
+        self.account = account
+        self._zone_id = None
+
+    def call(self, method, path, body=None, params=None):
+        url = API_BASE + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        data = json.dumps(body).encode() if body is not None else None
+        status, raw = self.ctx.transport(method, url, headers, data)
+        try:
+            doc = json.loads(raw or b"{}")
+        except ValueError:
+            raise Die(f"Cloudflare API {method} {path}: HTTP {status}, non-JSON response")
+        if status >= 400 or not doc.get("success", False):
+            errs = "; ".join(f"{e.get('code')}: {e.get('message')}" for e in doc.get("errors") or [])
+            raise Die(f"Cloudflare API {method} {path}: HTTP {status} {errs}".rstrip())
+        return doc.get("result")
+
+    def paged(self, path, params=None):
+        out, page = [], 1
+        while True:
+            p = dict(params or {}, page=page, per_page=100)
+            url_doc = self.call("GET", path, params=p)
+            out.extend(url_doc or [])
+            if not url_doc or len(url_doc) < 100:
+                return out
+            page += 1
+
+    def mutate(self, method, path, body=None, what=""):
+        """Every write goes through here so --dry-run can't be bypassed."""
+        if self.ctx.dry_run:
+            self.ctx.con.dry(what or f"{method} {path}")
+            return None
+        return self.call(method, path, body)
+
+    # tunnels
+    def acct(self, rest):
+        return f"/accounts/{self.account}{rest}"
+
+    def tunnel_by_name(self, name):
+        found = self.call("GET", self.acct("/cfd_tunnel"), params={"name": name, "is_deleted": "false"}) or []
+        found = [t for t in found if t.get("name") == name and not t.get("deleted_at")]
+        if len(found) > 1:
+            raise Die(f"{len(found)} live tunnels are named {name!r}; resolve that in the dashboard first")
+        return found[0] if found else None
+
+    def tunnels(self):
+        return [t for t in self.paged(self.acct("/cfd_tunnel"), {"is_deleted": "false"}) if not t.get("deleted_at")]
+
+    def tunnel_token(self, tid):
+        return self.ctx.con.secret(self.call("GET", self.acct(f"/cfd_tunnel/{tid}/token")))
+
+    def connectors(self, tid):
+        return self.call("GET", self.acct(f"/cfd_tunnel/{tid}/connections")) or []
+
+    def get_config(self, tid):
+        res = self.call("GET", self.acct(f"/cfd_tunnel/{tid}/configurations")) or {}
+        return res.get("config") or {}
+
+    # dns
+    def zone_id(self):
+        if not self._zone_id:
+            zones = self.call("GET", "/zones", params={"name": self.ctx.zone}) or []
+            if not zones:
+                raise Die(f"zone {self.ctx.zone!r} not found (set CF_ZONE)")
+            self._zone_id = zones[0]["id"]
+        return self._zone_id
+
+    def dns_records(self, name):
+        recs = self.call("GET", f"/zones/{self.zone_id()}/dns_records", params={"name": name}) or []
+        return [r for r in recs if r.get("name") == name]  # exact name, never a neighbour
+
+    def dns_cnames(self):
+        return self.paged(f"/zones/{self.zone_id()}/dns_records", {"type": "CNAME"})
+
+    # access
+    def access_apps(self):
+        return self.paged(self.acct("/access/apps"))
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+
+def tunnel_target(tid):
+    return f"{tid}.cfargotunnel.com"
+
+
+def app_domains(app):
+    doms = []
+    if app.get("domain"):
+        doms.append(app["domain"])
+    doms += app.get("self_hosted_domains") or []
+    doms += [d.get("uri") for d in app.get("destinations") or [] if d.get("type", "public") == "public" and d.get("uri")]
+    return sorted(set(doms))
+
+
+def app_covers(app, host):
+    """True if the app protects every path of `host` (exact or wildcard)."""
+    for d in app_domains(app):
+        d = d.rstrip("/")
+        if d == host:
+            return True
+        if d.startswith("*.") and "/" not in d and fnmatch.fnmatch(host, d):
+            return True
+    return False
+
+
+def apps_exactly_for(apps, host):
+    return [a for a in apps if host in [d.rstrip("/") for d in app_domains(a)]]
+
+
+def is_loopback_origin(url):
+    u = urllib.parse.urlparse(url)
+    if u.scheme in ("unix", "unix+tls", "http_status", "hello_world"):
+        return True
+    h = (u.hostname or "").lower()
+    return h in ("localhost", "::1") or h.startswith("127.")
+
+
+def parse_origin(arg):
+    if re.fullmatch(r"\d{1,5}", arg):
+        return f"http://127.0.0.1:{arg}"
+    if "://" in arg or arg.startswith(("unix:", "http_status:")):
+        return arg
+    raise Die(f"origin must be a port or a URL, got {arg!r}")
+
+
+def is_catch_all(rule):
+    return not rule.get("hostname") and not rule.get("path")
+
+
+def render(template, **vals):
+    text = (TEMPLATES / template).read_text()
+    for k, v in vals.items():
+        text = text.replace("{{" + k + "}}", xml_escape(v) if template.endswith(".plist") else v)
+    if "{{" in text:
+        raise Die(f"template {template}: unfilled placeholder")
+    return text
+
+
+def sha256(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def scrubbed_env(base):
+    """The env every child process gets: no API token, by name or by value."""
+    tokens = {base.get(k) for k in API_TOKEN_VARS} - {None, ""}
+    return {k: v for k, v in base.items() if k not in API_TOKEN_VARS and v not in tokens}
+
+
+def load_secret_file(env):
+    """Fallback for non-zsh callers: read NAME='value' lines from the secrets env file."""
+    path = Path(env.get("TOOLBELT_SECRETS_ENV") or Path(env.get("HOME", "~")).expanduser() / ".config/toolbelt/secrets.env")
+    vals = {}
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return vals
+    for line in lines:
+        m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if m:
+            try:
+                parts = shlex.split(m.group(2))
+            except ValueError:
+                continue
+            vals[m.group(1)] = parts[0] if parts else ""
+    return vals
+
+
+# ── hosts (local or ssh over the tailnet) ────────────────────────────────────
+
+
+PROBE = r"""
+echo "os=$(uname -s)"
+echo "arch=$(uname -m)"
+echo "user=$(id -un)"
+echo "uid=$(id -u)"
+echo "home=$HOME"
+cf=$(command -v cloudflared 2>/dev/null || true)
+if [ -z "$cf" ]; then
+  for p in /opt/homebrew/bin/cloudflared /usr/local/bin/cloudflared /usr/bin/cloudflared; do
+    [ -x "$p" ] && cf=$p && break
+  done
+fi
+echo "cloudflared=$cf"
+if [ -n "$cf" ] && "$cf" tunnel run --help 2>&1 | grep -q -- '--token-file'; then echo "token_file_flag=yes"; fi
+sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+tok="$HOME/__TOKEN_DIR__/token"
+[ -s "$tok" ] && echo "token_sha=$(sum "$tok")"
+if [ "$(uname -s)" = Darwin ]; then
+  def="$HOME/Library/LaunchAgents/__LABEL__.plist"
+  [ -f "$def" ] && echo "service_sha=$(sum "$def")"
+  { launchctl print "gui/$(id -u)/__LABEL__" || launchctl print "user/$(id -u)/__LABEL__"; } >/dev/null 2>&1 && echo "service_loaded=yes"
+  [ -e "__LEGACY__" ] && echo "legacy_daemon=yes"
+  for f in "$HOME"/Library/LaunchAgents/*.plist /Library/LaunchAgents/*.plist /Library/LaunchDaemons/*.plist; do
+    [ -f "$f" ] || continue
+    [ "$f" = "$def" ] && continue
+    [ "$f" = "__LEGACY__" ] && continue
+    grep -q cloudflared "$f" 2>/dev/null && echo "foreign=$f"
+  done
+else
+  def="__UNIT_PATH__"
+  [ -f "$def" ] && echo "service_sha=$(sum "$def")"
+  systemctl is-active --quiet __UNIT__ 2>/dev/null && echo "service_loaded=yes"
+  for f in /etc/systemd/system/*.service /usr/lib/systemd/system/*.service /lib/systemd/system/*.service "$HOME"/.config/systemd/user/*.service; do
+    [ -f "$f" ] || continue
+    [ "$f" = "$def" ] && continue
+    grep -Eq '^ExecStart=.*cloudflared.* tunnel' "$f" 2>/dev/null && echo "foreign=$f"
+  done
+fi
+true
+""".replace("__TOKEN_DIR__", TOKEN_DIR).replace("__LABEL__", LABEL).replace("__LEGACY__", LEGACY_DAEMON) \
+   .replace("__UNIT_PATH__", UNIT_PATH).replace("__UNIT__", UNIT)
+
+WRITE_TOKEN = f"""set -eu
+umask 077
+d="$HOME/{TOKEN_DIR}"
+mkdir -p "$d"
+chmod 700 "$d"
+cat > "$d/token.new"
+chmod 600 "$d/token.new"
+mv "$d/token.new" "$d/token"
+"""
+
+INSTALL_MACOS = f"""set -eu
+uid=$(id -u)
+def="$HOME/Library/LaunchAgents/{LABEL}.plist"
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+cat > "$def.new"
+mv "$def.new" "$def"
+# bootout first: launchd never runs two copies of one label, and we replace ours in place.
+launchctl bootout "gui/$uid/{LABEL}" 2>/dev/null || true
+launchctl bootout "user/$uid/{LABEL}" 2>/dev/null || true
+if launchctl bootstrap "gui/$uid" "$def" 2>/dev/null; then dom="gui/$uid"; else launchctl bootstrap "user/$uid" "$def"; dom="user/$uid"; fi
+launchctl enable "$dom/{LABEL}"
+launchctl kickstart -k "$dom/{LABEL}"
+"""
+
+INSTALL_LINUX = f"""set -eu
+sudo -n true 2>/dev/null || {{ echo "passwordless sudo is required to install {UNIT}" >&2; exit 1; }}
+tmp=$(mktemp)
+cat > "$tmp"
+sudo install -m 644 "$tmp" {UNIT_PATH}
+rm -f "$tmp"
+sudo systemctl daemon-reload
+sudo systemctl enable {UNIT}
+# restart (not start): systemd runs one instance of a unit, so this replaces ours in place.
+sudo systemctl restart {UNIT}
+"""
+
+UNINSTALL_MACOS = f"""set -eu
+uid=$(id -u)
+launchctl bootout "gui/$uid/{LABEL}" 2>/dev/null || true
+launchctl bootout "user/$uid/{LABEL}" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/{LABEL}.plist"
+rm -rf "$HOME/{TOKEN_DIR}"
+"""
+
+UNINSTALL_LINUX = f"""set -eu
+sudo -n true 2>/dev/null || {{ echo "passwordless sudo is required to remove {UNIT}" >&2; exit 1; }}
+sudo systemctl disable --now {UNIT} 2>/dev/null || true
+sudo rm -f {UNIT_PATH}
+sudo systemctl daemon-reload
+rm -rf "$HOME/{TOKEN_DIR}"
+"""
+
+INSTALL_CLOUDFLARED_MACOS = """set -eu
+brew=$(command -v brew 2>/dev/null || true)
+for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do [ -z "$brew" ] && [ -x "$p" ] && brew=$p; done
+[ -n "$brew" ] || { echo "Homebrew not found; install cloudflared by hand" >&2; exit 1; }
+"$brew" install cloudflared
+"""
+
+INSTALL_CLOUDFLARED_LINUX = """set -eu
+sudo -n true 2>/dev/null || { echo "passwordless sudo is required to install cloudflared" >&2; exit 1; }
+if command -v dnf >/dev/null 2>&1; then
+  curl -fsSL https://pkg.cloudflare.com/cloudflared.repo | sudo tee /etc/yum.repos.d/cloudflared.repo >/dev/null
+  sudo dnf install -y cloudflared
+elif command -v apt-get >/dev/null 2>&1; then
+  sudo mkdir -p --mode=0755 /usr/share/keyrings
+  curl -fsSL https://pkg.cloudflare.com/cloudflare-public-v2.gpg | sudo tee /usr/share/keyrings/cloudflare-public-v2.gpg >/dev/null
+  echo 'deb [signed-by=/usr/share/keyrings/cloudflare-public-v2.gpg] https://pkg.cloudflare.com/cloudflared any main' \
+    | sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
+  sudo apt-get update -q && sudo apt-get install -y cloudflared
+else
+  case "$(uname -m)" in
+    x86_64) a=amd64 ;; aarch64|arm64) a=arm64 ;; armv7l) a=arm ;;
+    *) echo "no cloudflared release binary for $(uname -m)" >&2; exit 1 ;;
+  esac
+  tmp=$(mktemp)
+  curl -fsSL -o "$tmp" "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$a"
+  sudo install -m 755 "$tmp" /usr/local/bin/cloudflared
+  rm -f "$tmp"
+fi
+"""
+
+
+class Host:
+    def __init__(self, ctx, ssh=None):
+        self.ctx = ctx
+        self.ssh = ssh  # None = this machine (the hub)
+        self.name = ssh or "local"
+
+    def _argv(self, script):
+        if self.ssh is None:
+            return ["sh", "-c", script]
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", self.ssh,
+                "sh -c " + shlex.quote(script)]
+
+    def run(self, what, script, stdin=None):
+        r = self.ctx.runner(self._argv(script), stdin, scrubbed_env(self.ctx.env))
+        if r.returncode != 0:
+            raise Die(f"{self.name}: {what} failed (exit {r.returncode}): {(r.stderr or '').strip()}")
+        return r.stdout or ""
+
+    def mutate(self, what, script, stdin=None):
+        if self.ctx.dry_run:
+            self.ctx.con.dry(f"{what} on {self.name}")
+            return ""
+        self.ctx.con.step(f"{self.name}: {what}")
+        return self.run(what, script, stdin)
+
+    def probe(self):
+        facts = {"foreign": []}
+        for line in self.run("probe", PROBE).splitlines():
+            k, sep, v = line.partition("=")
+            if not sep:
+                continue
+            if k == "foreign":
+                facts["foreign"].append(v)
+            else:
+                facts[k] = v
+        if facts.get("os") not in ("Darwin", "Linux"):
+            raise Die(f"{self.name}: unsupported OS {facts.get('os')!r}")
+        return facts
+
+
+# ── context ──────────────────────────────────────────────────────────────────
+
+
+class Ctx:
+    def __init__(self, env, transport, runner, sleep, con, dry_run=False):
+        self.env = env
+        self.transport = transport
+        self.runner = runner
+        self.sleep = sleep
+        self.con = con
+        self.dry_run = dry_run
+        self.zone = env.get("CF_ZONE") or DEFAULT_ZONE
+        self.tries = int(env.get("CF_TUNNEL_TRIES") or 12)
+        self.interval = float(env.get("CF_TUNNEL_INTERVAL") or 5)
+
+
+def default_runner(argv, stdin, env):
+    return subprocess.run(argv, input=stdin, capture_output=True, text=True, env=env, timeout=900)
+
+
+def make_api(ctx):
+    env = dict(load_secret_file(ctx.env), **{k: v for k, v in ctx.env.items() if v})
+    token = env.get("CLOUDFLARE_API_TOKEN")
+    account = env.get("CF_ACCOUNT_ID")
+    if not token or not account:
+        raise Die("CLOUDFLARE_API_TOKEN and CF_ACCOUNT_ID must be set (store-secret NAME on the hub; "
+                  "see references/managing-secrets.md). Only the hub holds them.")
+    ctx.con.secret(token)
+    if not ctx.env.get("CF_ZONE") and env.get("CF_ZONE"):
+        ctx.zone = env["CF_ZONE"]
+    return CF(ctx, token, account)
+
+
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
+
+
+def valid_name(name, what):
+    """Machine names and ssh hosts: no leading '-', so ssh can't parse one as an option."""
+    if not NAME_RE.fullmatch(name or ""):
+        raise Die(f"invalid {what} {name!r}: use letters, digits, '.' and '-', starting with a letter or digit")
+    return name
+
+
+def target_host(ctx, args):
+    if args.local and args.ssh:
+        raise Die("--local and --ssh are mutually exclusive")
+    return Host(ctx, None if args.local else valid_name(args.ssh or args.machine, "ssh host"))
+
+
+def require_tunnel(api, name):
+    t = api.tunnel_by_name(name)
+    if not t:
+        raise Die(f"no tunnel named {name!r} (onboard it with: cf-tunnel add {name})")
+    return t
+
+
+def require_in_zone(ctx, host):
+    if host != ctx.zone and not host.endswith("." + ctx.zone):
+        raise Die(f"{host} is not in zone {ctx.zone} (set CF_ZONE)")
+
+
+# ── add ──────────────────────────────────────────────────────────────────────
+
+
+def foreign_service_help(facts, host):
+    lines = []
+    if facts.get("legacy_daemon"):
+        lines += [
+            f"{host.name} has the system-wide cloudflared LaunchDaemon ({LEGACY_DAEMON}).",
+            "cf-tunnel will not remove it. If it runs this machine's tunnel, it would run alongside ours.",
+            "Remove it yourself (see `cf-tunnel migrate` for the zero-downtime order):",
+            "    sudo cloudflared service uninstall",
+            f"    # or: sudo launchctl bootout system/com.cloudflare.cloudflared && sudo rm {LEGACY_DAEMON}",
+        ]
+    for f in facts["foreign"]:
+        lines.append(f"{host.name}: another cloudflared service is installed: {f}")
+        if f.endswith(".plist"):
+            dom = "system" if f.startswith("/Library/LaunchDaemons/") else "gui/$(id -u)"
+            sudo = "sudo " if dom == "system" else ""
+            lines.append(f"    {sudo}launchctl bootout {dom} {f} && {sudo}rm {f}")
+        else:
+            unit = os.path.basename(f)
+            lines.append(f"    sudo systemctl disable --now {unit} && sudo rm {f} && sudo systemctl daemon-reload")
+    return lines
+
+
+def wait_for_connector(ctx, api, tid, name):
+    for i in range(ctx.tries):
+        live = [c for c in api.connectors(tid) if c.get("conns")]
+        if live:
+            n = sum(len(c["conns"]) for c in live)
+            ctx.con.ok(f"tunnel {name} is connected ({n} connection{'s' * (n != 1)})")
+            return
+        if i + 1 < ctx.tries:
+            ctx.sleep(ctx.interval)
+    raise Die(f"tunnel {name} shows no active connections; check the service log on the machine")
+
+
+def cmd_add(ctx, args):
+    api = make_api(ctx)
+    host = target_host(ctx, args)
+
+    ctx.con.step(f"probing {host.name}")
+    facts = host.probe()
+    ctx.con.ok(f"{facts['os']} {facts.get('arch', '')}, user {facts['user']}")
+
+    # Invariant: never leave two cloudflared services running one tunnel.
+    if facts.get("legacy_daemon") or facts["foreign"]:
+        for line in foreign_service_help(facts, host):
+            ctx.con.warn(line)
+        raise Die(f"refusing to install a second cloudflared service on {host.name}")
+
+    tunnel = api.tunnel_by_name(args.machine)
+    if tunnel and tunnel.get("config_src") != "cloudflare":
+        raise Die(f"tunnel {args.machine} is locally managed; move it first: cf-tunnel migrate {args.machine}")
+    if tunnel:
+        ctx.con.ok(f"tunnel {args.machine} exists ({tunnel['id']}), reusing it")
+    else:
+        tunnel = api.mutate("POST", api.acct("/cfd_tunnel"), {"name": args.machine, "config_src": "cloudflare"},
+                            what=f"create remotely-managed tunnel {args.machine}")
+        if tunnel:
+            ctx.con.ok(f"created tunnel {args.machine} ({tunnel['id']})")
+    if ctx.dry_run and not tunnel:
+        ctx.con.dry(f"install cloudflared + {LABEL if facts['os'] == 'Darwin' else UNIT} on {host.name}")
+        return 0
+
+    if not facts.get("cloudflared"):
+        host.mutate("install cloudflared",
+                    INSTALL_CLOUDFLARED_MACOS if facts["os"] == "Darwin" else INSTALL_CLOUDFLARED_LINUX)
+        if not ctx.dry_run:
+            facts = host.probe()
+            if not facts.get("cloudflared"):
+                raise Die(f"{host.name}: cloudflared still not found after install")
+    cloudflared = facts.get("cloudflared") or ("/opt/homebrew/bin/cloudflared" if facts["os"] == "Darwin"
+                                               else "/usr/bin/cloudflared")
+    if facts.get("cloudflared") and not facts.get("token_file_flag"):
+        raise Die(f"{host.name}: {cloudflared} has no --token-file; upgrade cloudflared")
+
+    token_file = f"{facts['home']}/{TOKEN_DIR}/token"
+    if facts["os"] == "Darwin":
+        service = render("ai.hermes.cloudflared.plist", LABEL=LABEL, CLOUDFLARED=cloudflared,
+                         TOKEN_FILE=token_file, LOG_FILE=f"{facts['home']}/Library/Logs/cloudflared-hermes.log")
+        install, svc_name = INSTALL_MACOS, f"LaunchAgent {LABEL}"
+    else:
+        service = render("cloudflared-hermes.service", USER=facts["user"], CLOUDFLARED=cloudflared,
+                         TOKEN_FILE=token_file)
+        install, svc_name = INSTALL_LINUX, f"systemd unit {UNIT}"
+
+    token = api.tunnel_token(tunnel["id"])
+    token_same = facts.get("token_sha") == sha256(token)
+    service_same = facts.get("service_sha") == sha256(service)
+
+    if token_same and service_same and facts.get("service_loaded"):
+        ctx.con.ok(f"{svc_name} already installed and running on {host.name}")
+    else:
+        if not token_same:
+            host.mutate(f"write tunnel token to ~/{TOKEN_DIR}/token (mode 600)", WRITE_TOKEN, stdin=token)
+        host.mutate(f"install + (re)start {svc_name}", install, stdin=service)
+    if ctx.dry_run:
+        return 0
+    wait_for_connector(ctx, api, tunnel["id"], args.machine)
+    return 0
+
+
+# ── route / unroute ──────────────────────────────────────────────────────────
+
+
+def put_ingress(ctx, api, tunnel, config, ingress, what):
+    new = dict(config, ingress=ingress)
+    api.mutate("PUT", api.acct(f"/cfd_tunnel/{tunnel['id']}/configurations"), {"config": new}, what=what)
+
+
+def verify_access(ctx, host):
+    """Return None if https://host answers 302 -> *.cloudflareaccess.com, else what it saw."""
+    seen = "no response"
+    for i in range(ctx.tries):
+        r = ctx.runner(["curl", "-sI", "--max-time", "10", f"https://{host}"], None, scrubbed_env(ctx.env))
+        if r.returncode == 0 and r.stdout:
+            status = re.match(r"HTTP/\S+\s+(\d{3})", r.stdout)
+            loc = re.search(r"(?im)^location:\s*(\S+)", r.stdout)
+            code = status.group(1) if status else "?"
+            loc_host = (urllib.parse.urlparse(loc.group(1)).hostname or "") if loc else ""
+            if code == "302" and loc_host.endswith(".cloudflareaccess.com"):
+                return None
+            seen = f"HTTP {code}" + (f" -> {loc.group(1)}" if loc else "")
+        else:
+            seen = f"curl exit {r.returncode}"
+        if i + 1 < ctx.tries:
+            ctx.sleep(ctx.interval)
+    return seen
+
+
+def access_create_body(ref, host):
+    body = {"name": host, "domain": host, "type": "self_hosted"}
+    for k in ("session_duration", "allowed_idps", "auto_redirect_to_identity", "app_launcher_visible"):
+        if k in ref:
+            body[k] = ref[k]
+    pols = []
+    for i, p in enumerate(sorted(ref.get("policies") or [], key=lambda p: p.get("precedence", 0)), 1):
+        if p.get("reusable"):
+            pols.append({"id": p["id"], "precedence": i})
+        else:
+            pols.append({k: p[k] for k in ("name", "decision", "include", "exclude", "require") if k in p}
+                        | {"precedence": i})
+    if not pols:
+        raise Die(f"reference Access app {ref.get('domain')} has no policies; refusing to copy an open app")
+    body["policies"] = pols
+    return body
+
+
+def cmd_route(ctx, args):
+    api = make_api(ctx)
+    host = args.hostname.lower().rstrip(".")
+    require_in_zone(ctx, host)
+    origin = parse_origin(args.origin)
+    if not is_loopback_origin(origin):
+        ctx.con.warn(f"origin {origin} is not loopback: the tunnel will reach across the network from the machine")
+    tunnel = require_tunnel(api, args.machine)
+    tid, target = tunnel["id"], tunnel_target(tunnel["id"])
+
+    # Check everything before writing anything.
+    recs = api.dns_records(host)
+    prev = None
+    if len(recs) > 1:
+        raise Die(f"{host} has {len(recs)} DNS records; refusing to touch it")
+    if recs:
+        prev = recs[0]
+        content = (prev.get("content") or "").lower()
+        if prev.get("type") != "CNAME" or not content.endswith(".cfargotunnel.com"):
+            raise Die(f"{host} already has a {prev.get('type')} record ({prev.get('content')}) that is not a "
+                      "tunnel; refusing to overwrite it")
+        if content != target and not args.replace:
+            raise Die(f"{host} already routes to another tunnel ({content}); pass --replace to move it here")
+
+    apps = api.access_apps()
+    covering = [a for a in apps if app_covers(a, host)]
+    ref = None
+    if not covering:
+        refs = apps_exactly_for(apps, args.access_like)
+        if not refs:
+            raise Die(f"no Access app protects {host} and the reference app {args.access_like} was not found; "
+                      "refusing to publish it unprotected")
+        ref = api.call("GET", api.acct(f"/access/apps/{refs[0]['id']}"))
+        if not ref.get("policies"):
+            ref["policies"] = api.call("GET", api.acct(f"/access/apps/{refs[0]['id']}/policies")) or []
+        create_body = access_create_body(ref, host)
+
+    # 1. ingress rule, catch-all kept last, other rules untouched.
+    config = api.get_config(tid)
+    ingress = list(config.get("ingress") or [])
+    mine = [r for r in ingress if r.get("hostname") == host and not r.get("path")]
+    if mine and mine[0].get("service") == origin and len(mine) == 1:
+        ctx.con.ok(f"ingress {host} -> {origin} already set")
+    else:
+        rules = [r for r in ingress if not (r.get("hostname") == host and not r.get("path"))]
+        specific = [r for r in rules if not is_catch_all(r)]
+        catch = [r for r in rules if is_catch_all(r)] or [{"service": "http_status:404"}]
+        put_ingress(ctx, api, tunnel, config, specific + [{"hostname": host, "service": origin}] + catch[-1:],
+                    what=f"set ingress {host} -> {origin} on tunnel {args.machine}")
+        if not ctx.dry_run:
+            ctx.con.ok(f"ingress {host} -> {origin}")
+
+    # 2. Access before DNS, so there is no window where the name resolves unprotected.
+    if covering:
+        ctx.con.ok(f"Access app {covering[0].get('name')!r} already protects {host}")
+    else:
+        if api.mutate("POST", api.acct("/access/apps"), create_body,
+                      what=f"create Access app for {host} (policies copied from {args.access_like})") is not None:
+            ctx.con.ok(f"Access app created for {host}, policies copied from {args.access_like}")
+
+    # 3. proxied CNAME (only this exact name).
+    zid = api.zone_id()
+    want = {"type": "CNAME", "name": host, "content": target, "proxied": True, "comment": f"cf-tunnel {args.machine}"}
+    if prev and prev.get("content", "").lower() == target and prev.get("proxied"):
+        ctx.con.ok(f"DNS {host} -> {target} already set")
+    elif prev:
+        api.mutate("PATCH", f"/zones/{zid}/dns_records/{prev['id']}", want, what=f"point DNS {host} at {target}")
+    else:
+        api.mutate("POST", f"/zones/{zid}/dns_records", want, what=f"create proxied CNAME {host} -> {target}")
+
+    if ctx.dry_run:
+        ctx.con.dry(f"check that https://{host} redirects to Access")
+        return 0
+
+    # 4. refuse to finish while it's reachable without Access.
+    ctx.con.step(f"checking https://{host} is behind Access")
+    seen = verify_access(ctx, host)
+    if seen is None:
+        ctx.con.ok(f"https://{host} -> 302 to Access")
+        return 0
+    rec = (api.dns_records(host) or [None])[0]
+    if rec and rec.get("content", "").lower() == target:
+        if prev and prev.get("content", "").lower() != target:
+            api.mutate("PATCH", f"/zones/{zid}/dns_records/{rec['id']}",
+                       {k: prev[k] for k in ("type", "name", "content", "proxied") if k in prev},
+                       what=f"restore DNS {host} -> {prev.get('content')}")
+            ctx.con.warn(f"restored DNS {host} -> {prev.get('content')}")
+        else:
+            api.mutate("DELETE", f"/zones/{zid}/dns_records/{rec['id']}", what=f"remove DNS {host}")
+            ctx.con.warn(f"removed DNS record {host} so it is not public without Access")
+    raise Die(f"https://{host} did not redirect to Access ({seen}); fix the Access app, then re-run route")
+
+
+def cmd_unroute(ctx, args):
+    api = make_api(ctx)
+    host = args.hostname.lower().rstrip(".")
+    require_in_zone(ctx, host)
+    tunnel = require_tunnel(api, args.machine)
+    tid, target = tunnel["id"], tunnel_target(tunnel["id"])
+
+    config = api.get_config(tid)
+    ingress = list(config.get("ingress") or [])
+    keep = [r for r in ingress if r.get("hostname") != host or (r.get("path") and not args.all_paths)]
+    kept_paths = [r["path"] for r in keep if r.get("hostname") == host]
+    if kept_paths:
+        ctx.con.warn(f"keeping path-scoped rules for {host} ({', '.join(kept_paths)}); pass --all-paths to remove them")
+    if len(keep) == len(ingress):
+        ctx.con.ok(f"no ingress rule for {host} on {args.machine}")
+    else:
+        put_ingress(ctx, api, tunnel, config, keep, what=f"remove ingress {host} from tunnel {args.machine}")
+
+    zid = api.zone_id()
+    remaining = []
+    for rec in api.dns_records(host):
+        if rec.get("type") == "CNAME" and rec.get("content", "").lower() == target:
+            api.mutate("DELETE", f"/zones/{zid}/dns_records/{rec['id']}", what=f"delete DNS {host} -> {target}")
+        else:
+            remaining.append(rec)
+            ctx.con.warn(f"leaving DNS {rec.get('type')} {host} -> {rec.get('content')}: it is not this tunnel's")
+    if not ctx.dry_run:
+        remaining = api.dns_records(host)  # what is actually left, not what we meant to leave
+
+    if args.delete_access and remaining:
+        ctx.con.warn(f"keeping the Access app for {host}: a DNS record for it remains, and deleting Access "
+                     "would leave it public")
+    elif args.delete_access:
+        apps = apps_exactly_for(api.access_apps(), host)
+        for app in apps:
+            if app_domains(app) != [host]:
+                ctx.con.warn(f"leaving Access app {app.get('name')!r}: it also covers {', '.join(app_domains(app))}")
+                continue
+            api.mutate("DELETE", api.acct(f"/access/apps/{app['id']}"), what=f"delete Access app for {host}")
+        if not apps:
+            ctx.con.ok(f"no Access app for exactly {host}")
+    else:
+        ctx.con.print(f"  Access app for {host} kept (pass --delete-access to remove it)")
+    return 0
+
+
+# ── rm / ls ──────────────────────────────────────────────────────────────────
+
+
+def routed_hostnames(api, tunnel):
+    target = tunnel_target(tunnel["id"])
+    names = set()
+    if tunnel.get("config_src") == "cloudflare":
+        names |= {r["hostname"] for r in api.get_config(tunnel["id"]).get("ingress") or [] if r.get("hostname")}
+    names |= {r["name"] for r in api.dns_cnames() if (r.get("content") or "").lower() == target}
+    return sorted(names)
+
+
+def cmd_rm(ctx, args):
+    api = make_api(ctx)
+    tunnel = require_tunnel(api, args.machine)
+    routed = routed_hostnames(api, tunnel)
+    if routed and not args.force:
+        raise Die(f"{args.machine} still routes {', '.join(routed)}; `cf-tunnel unroute` them first (or --force)")
+    if routed:
+        ctx.con.warn(f"--force: leaving DNS/Access for {', '.join(routed)} in place; they will stop resolving")
+
+    if args.local or args.ssh:
+        host = target_host(ctx, args)
+        facts = host.probe()
+        host.mutate("stop + uninstall the cf-tunnel service and token",
+                    UNINSTALL_MACOS if facts["os"] == "Darwin" else UNINSTALL_LINUX)
+    elif [c for c in api.connectors(tunnel["id"]) if c.get("conns")] and not args.force:
+        raise Die(f"{args.machine} has live connectors; pass --ssh HOST or --local to uninstall them (or --force)")
+    else:
+        ctx.con.print("  no --ssh/--local given: not touching any machine")
+
+    acct = api.acct(f"/cfd_tunnel/{tunnel['id']}")
+    api.mutate("DELETE", acct + "/connections", what=f"clean up stale connections of {args.machine}")
+    api.mutate("DELETE", acct, what=f"delete tunnel {args.machine} ({tunnel['id']})")
+    if not ctx.dry_run:
+        ctx.con.ok(f"deleted tunnel {args.machine}")
+    return 0
+
+
+def cmd_ls(ctx, args):
+    api = make_api(ctx)
+    tunnels = sorted(api.tunnels(), key=lambda t: t.get("name", ""))
+    by_target = {}
+    for r in api.dns_cnames():
+        by_target.setdefault((r.get("content") or "").lower(), []).append(r["name"])
+    rows = [("NAME", "MANAGED", "STATUS", "CONNS", "ID", "HOSTNAMES")]
+    for t in tunnels:
+        names = set(by_target.get(tunnel_target(t["id"]), []))
+        if t.get("config_src") == "cloudflare":
+            names |= {r["hostname"] for r in api.get_config(t["id"]).get("ingress") or [] if r.get("hostname")}
+        conns = sum(len(c.get("conns") or []) for c in t.get("connections") or [])
+        rows.append((t["name"], "remote" if t.get("config_src") == "cloudflare" else "local",
+                     t.get("status", "?"), str(conns), t["id"][:8], ", ".join(sorted(names)) or "-"))
+    widths = [max(len(r[i]) for r in rows) for i in range(5)]
+    for r in rows:
+        ctx.con.print("  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[5])
+    return 0
+
+
+# ── migrate (a printed runbook, no automation) ───────────────────────────────
+
+
+RUNBOOK = """\
+Runbook: move locally-managed tunnel '{old}' to remotely-managed '{machine}' with no downtime.
+Nothing below is automated. The cf-tunnel steps are idempotent; try each with --dry-run first.
+
+0. Look first
+   cf-tunnel ls                                   # note {old}'s ID and hostnames
+   On {where}, find what runs it today and which config it reads:
+     macOS:  launchctl list | grep -i cloudflare; ls {legacy}
+     Linux:  systemctl list-units --all '*cloudflared*'
+   Keep a copy of its config.yml (~/.cloudflared/ or /etc/cloudflared/): its ingress
+   list is what you are moving.
+
+1. Migrate in the dashboard (the running connector keeps serving: no downtime)
+   Zero Trust -> Networks -> Tunnels -> {old} -> Migrate. Check that the imported
+   public hostnames match config.yml's ingress, then confirm. From here on the
+   connector ignores config.yml's ingress and uses the rules stored in Cloudflare.
+   Check each hostname still answers: curl -sI https://<hostname>  (302 to Access){rename}
+
+3. Hand the connector over to the cf-tunnel service (replicas overlap: no downtime)
+   a. On {where}, start a temporary foreground replica from the old credentials,
+      e.g. in a tmux pane:   cloudflared tunnel --config <that config.yml> run
+      Wait until `cf-tunnel ls` shows {machine} with more connections than before.
+   b. Remove the old service. The temporary replica keeps the hostnames up.
+        LaunchDaemon:  sudo cloudflared service uninstall
+        LaunchAgent:   launchctl bootout gui/$(id -u) <plist> && rm <plist>
+        systemd:       sudo systemctl disable --now <unit> && sudo rm <unit file>
+   c. cf-tunnel add {machine} {flag}
+      (it refuses while any other cloudflared service is still installed)
+   d. Once `cf-tunnel add` reports the tunnel connected, stop the temporary replica (Ctrl-C).
+
+4. Delete the locally-managed leftovers (only after step 3d)
+   rm ~/.cloudflared/<tunnel-id>.json ~/.cloudflared/cert.pem ~/.cloudflared/config.yml
+   (and the same files under /etc/cloudflared/ if the old service used those).
+   cert.pem is an account-wide login; the hub's API token replaces it.
+
+5. Verify
+   cf-tunnel ls       # {machine}: remote, healthy, same hostnames as before
+   curl -sI https://<each hostname>   # 302 to <team>.cloudflareaccess.com
+"""
+
+
+def cmd_migrate(ctx, args):
+    old = args.from_ or args.machine
+    rename = "" if old == args.machine else (
+        f"\n\n2. Rename it after the machine\n"
+        f"   Tunnels -> {old} -> Configure -> name: {args.machine}. The tunnel ID, and so every\n"
+        f"   CNAME pointing at it, is unchanged. (cf-tunnel finds tunnels by name.)")
+    if not rename:
+        rename = "\n\n2. (no rename needed: the tunnel is already named after the machine)"
+    flag = "--local" if args.local else f"--ssh {args.ssh or args.machine}"
+    where = "this hub" if args.local else (args.ssh or args.machine)
+    ctx.con.print(RUNBOOK.format(old=old, machine=args.machine, rename=rename, flag=flag, where=where,
+                                 legacy=LEGACY_DAEMON))
+    return 0
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="cf-tunnel", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def where(sp):
+        sp.add_argument("--ssh", metavar="HOST", help="tailnet host to ssh to (default: the machine name)")
+        sp.add_argument("--local", action="store_true", help="this machine (the hub)")
+
+    def dry(sp):
+        sp.add_argument("--dry-run", action="store_true", help="read, but print writes instead of making them")
+
+    a = sub.add_parser("add", help="create/reuse the machine's tunnel and install its service")
+    a.add_argument("machine")
+    where(a), dry(a)
+
+    r = sub.add_parser("route", help="publish a hostname on a machine's tunnel, behind Access")
+    r.add_argument("machine")
+    r.add_argument("hostname")
+    r.add_argument("origin", metavar="port|url")
+    r.add_argument("--access-like", default=DEFAULT_ACCESS_LIKE, metavar="HOSTNAME",
+                   help=f"copy Access policies from this app if none exists (default {DEFAULT_ACCESS_LIKE})")
+    r.add_argument("--replace", action="store_true", help="move the hostname from another tunnel")
+    dry(r)
+
+    u = sub.add_parser("unroute", help="remove a hostname's ingress rule and CNAME")
+    u.add_argument("machine")
+    u.add_argument("hostname")
+    u.add_argument("--delete-access", action="store_true",
+                   help="also delete its Access app (only if no DNS record for the name remains)")
+    u.add_argument("--all-paths", action="store_true", help="also remove path-scoped ingress rules for the hostname")
+    dry(u)
+
+    m = sub.add_parser("rm", help="uninstall a machine's service and delete its tunnel")
+    m.add_argument("machine")
+    m.add_argument("--force", action="store_true", help="even if hostnames still route to it")
+    where(m), dry(m)
+
+    sub.add_parser("ls", help="tunnels with status and hostnames")
+
+    g = sub.add_parser("migrate", help="print the locally-managed -> remotely-managed runbook")
+    g.add_argument("machine")
+    g.add_argument("--from", dest="from_", metavar="OLD", help="current tunnel name (default: the machine)")
+    where(g)
+    return p
+
+
+COMMANDS = {"add": cmd_add, "route": cmd_route, "unroute": cmd_unroute, "rm": cmd_rm, "ls": cmd_ls,
+            "migrate": cmd_migrate}
+
+
+def main(argv=None, *, env=None, transport=None, runner=None, sleep=None, out=None, err=None):
+    args = build_parser().parse_args(argv)
+    con = Console(out, err)
+    ctx = Ctx(dict(os.environ if env is None else env), transport or urllib_transport, runner or default_runner,
+              sleep or time.sleep, con, dry_run=getattr(args, "dry_run", False))
+    try:
+        for attr, what in (("machine", "machine name"), ("ssh", "ssh host"), ("from_", "tunnel name")):
+            if getattr(args, attr, None) is not None:
+                valid_name(getattr(args, attr), what)
+        return COMMANDS[args.cmd](ctx, args)
+    except Die as e:
+        print(con.redact(f"cf-tunnel: {e}"), file=con.err)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

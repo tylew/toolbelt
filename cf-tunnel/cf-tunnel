@@ -485,10 +485,19 @@ def valid_name(name, what):
     return name
 
 
+def valid_ssh(dest, what="ssh host"):
+    """[user@]host, each part checked against NAME_RE; the destination follows `--`."""
+    user, at, host = dest.rpartition("@") if dest else ("", "", dest)
+    if at:
+        valid_name(user, "ssh user")
+    valid_name(host, what)
+    return dest
+
+
 def target_host(ctx, args):
     if args.local and args.ssh:
         raise Die("--local and --ssh are mutually exclusive")
-    return Host(ctx, None if args.local else valid_name(args.ssh or args.machine, "ssh host"))
+    return Host(ctx, None if args.local else valid_ssh(args.ssh or args.machine))
 
 
 def require_tunnel(api, name):
@@ -614,24 +623,87 @@ def put_ingress(ctx, api, tunnel, config, ingress, what):
     api.mutate("PUT", api.acct(f"/cfd_tunnel/{tunnel['id']}/configurations"), {"config": new}, what=what)
 
 
+DOH_URL = "https://cloudflare-dns.com/dns-query"
+CURL_COULDNT_RESOLVE = 6
+
+
+def run_quiet(ctx, argv):
+    """Run a read-only hub command; a missing binary counts as a failure, not a crash."""
+    try:
+        return ctx.runner(argv, None, scrubbed_env(ctx.env))
+    except OSError:
+        return None
+
+
+def resolve_public(ctx, host):
+    """Resolve `host` via 1.1.1.1, bypassing the local resolver and its negative cache.
+
+    A CNAME created seconds ago is often NXDOMAIN-cached by the hub's own resolver
+    (macOS's mDNSResponder in particular) for minutes. Ask 1.1.1.1 directly: DoH
+    with cloudflare-dns.com pinned to 1.1.1.1 (so no local lookup at all), then
+    `dig @1.1.1.1` if DoH fails. Returns an IPv4 address or None.
+    """
+    q = urllib.parse.urlencode({"name": host, "type": "A"})
+    r = run_quiet(ctx, ["curl", "-s", "--max-time", "5", "--resolve", "cloudflare-dns.com:443:1.1.1.1",
+                        "-H", "accept: application/dns-json", f"{DOH_URL}?{q}"])
+    if r and r.returncode == 0:
+        try:
+            doc = json.loads(r.stdout or "{}")
+        except ValueError:
+            doc = {}
+        for ans in doc.get("Answer") or []:
+            if ans.get("type") == 1 and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ans.get("data", "")):
+                return ans["data"]
+        if doc.get("Status") is not None:
+            return None  # DoH answered (e.g. NXDOMAIN); no point asking again
+    r = run_quiet(ctx, ["dig", "+short", "+time=3", "+tries=1", "@1.1.1.1", host, "A"])
+    if r and r.returncode == 0:
+        for line in (r.stdout or "").split():
+            if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", line):
+                return line
+    return None
+
+
 def verify_access(ctx, host):
-    """Return None if https://host answers 302 -> *.cloudflareaccess.com, else what it saw."""
-    seen = "no response"
+    """Check that https://host answers 302 -> *.cloudflareaccess.com.
+
+    Returns (outcome, seen): outcome is "ok", "unresolved" (the name never
+    resolved, so nothing was learned) or "fail" (it answered, and not with Access).
+    """
+    seen, answered = "no response", False
     for i in range(ctx.tries):
-        r = ctx.runner(["curl", "-sI", "--max-time", "10", f"https://{host}"], None, scrubbed_env(ctx.env))
-        if r.returncode == 0 and r.stdout:
+        ip = resolve_public(ctx, host)
+        pin = ["--resolve", f"{host}:443:{ip}"] if ip else []
+        r = ctx.runner(["curl", "-sI", "--max-time", "10", *pin, f"https://{host}"], None, scrubbed_env(ctx.env))
+        if r.returncode == CURL_COULDNT_RESOLVE:
+            seen = "could not resolve " + host
+        elif r.returncode == 0 and r.stdout:
             status = re.match(r"HTTP/\S+\s+(\d{3})", r.stdout)
             loc = re.search(r"(?im)^location:\s*(\S+)", r.stdout)
             code = status.group(1) if status else "?"
             loc_host = (urllib.parse.urlparse(loc.group(1)).hostname or "") if loc else ""
             if code == "302" and loc_host.endswith(".cloudflareaccess.com"):
-                return None
+                return "ok", None
+            answered = True
             seen = f"HTTP {code}" + (f" -> {loc.group(1)}" if loc else "")
         else:
+            answered = True
             seen = f"curl exit {r.returncode}"
         if i + 1 < ctx.tries:
             ctx.sleep(ctx.interval)
-    return seen
+    return ("fail" if answered else "unresolved"), seen
+
+
+def access_confirmed(api, host):
+    """True if the API shows an Access app covering `host` that has at least one policy."""
+    for app in api.access_apps():
+        if not app_covers(app, host):
+            continue
+        detail = api.call("GET", api.acct(f"/access/apps/{app['id']}")) or {}
+        pols = detail.get("policies") or api.call("GET", api.acct(f"/access/apps/{app['id']}/policies")) or []
+        if pols:
+            return True
+    return False
 
 
 def access_create_body(ref, host):
@@ -728,9 +800,15 @@ def cmd_route(ctx, args):
 
     # 4. refuse to finish while it's reachable without Access.
     ctx.con.step(f"checking https://{host} is behind Access")
-    seen = verify_access(ctx, host)
-    if seen is None:
+    outcome, seen = verify_access(ctx, host)
+    if outcome == "ok":
         ctx.con.ok(f"https://{host} -> 302 to Access")
+        return 0
+    if outcome == "unresolved" and access_confirmed(api, host):
+        # Nothing answered, so nothing is public yet, and the API shows the Access
+        # app that will gate it. Deleting the record here would undo a correct route.
+        ctx.con.warn(f"{host} did not resolve yet ({seen}); the Access app for it is confirmed via the API, "
+                     f"so the DNS record stays. Re-check later: curl -sI https://{host}")
         return 0
     rec = (api.dns_records(host) or [None])[0]
     if rec and rec.get("content", "").lower() == target:
@@ -918,7 +996,7 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def where(sp):
-        sp.add_argument("--ssh", metavar="HOST", help="tailnet host to ssh to (default: the machine name)")
+        sp.add_argument("--ssh", metavar="HOST", help="[user@]tailnet host to ssh to (default: the machine name)")
         sp.add_argument("--local", action="store_true", help="this machine (the hub)")
 
     def dry(sp):
@@ -971,7 +1049,7 @@ def main(argv=None, *, env=None, transport=None, runner=None, sleep=None, out=No
     try:
         for attr, what in (("machine", "machine name"), ("ssh", "ssh host"), ("from_", "tunnel name")):
             if getattr(args, attr, None) is not None:
-                valid_name(getattr(args, attr), what)
+                (valid_ssh if attr == "ssh" else valid_name)(getattr(args, attr), what)
         return COMMANDS[args.cmd](ctx, args)
     except Die as e:
         print(con.redact(f"cf-tunnel: {e}"), file=con.err)

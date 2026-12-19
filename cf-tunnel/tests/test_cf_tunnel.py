@@ -169,10 +169,33 @@ class FakeMachine:
         self.scripts = []      # (kind, stdin) for every non-probe script run
         self.curl = "HTTP/2 302\r\nlocation: https://team.cloudflareaccess.com/cdn-cgi/access/login\r\n\r\n"
         self.connect_tunnel = None
+        # DNS as seen from the hub: what 1.1.1.1 answers (None = NXDOMAIN), whether
+        # the local resolver has the name negative-cached, and which tools exist.
+        self.public_ip = "104.16.1.1"
+        self.local_nxdomain = False
+        self.doh_ok = True
+        self.has_dig = True
 
     def __call__(self, argv, stdin, env):
         self.calls.append((list(argv), stdin, dict(env)))
+        if argv[0] == "curl" and any("dns-query" in a for a in argv):
+            if not self.doh_ok:
+                return Result(7)
+            if self.public_ip is None:
+                return Result(0, json.dumps({"Status": 3}))
+            return Result(0, json.dumps({"Status": 0, "Answer": [
+                {"name": "x", "type": 5, "data": "tun.cfargotunnel.com."},
+                {"name": "x", "type": 1, "data": self.public_ip}]}))
+        if argv[0] == "dig":
+            if not self.has_dig:
+                raise FileNotFoundError("dig")
+            return Result(0, f"{self.public_ip}\n" if self.public_ip else "")
         if argv[0] == "curl":
+            pinned = "--resolve" in argv
+            if not pinned and self.local_nxdomain:
+                return Result(6, "", "curl: (6) Could not resolve host")
+            if not pinned and self.public_ip is None:
+                return Result(6, "", "curl: (6) Could not resolve host")
             return Result(0, self.curl)
         script = argv[-1]
         if 'echo "os=$(uname -s)"' in script:
@@ -482,8 +505,9 @@ class RouteTests(RouteBase):
         [app] = [a for a in self.cf.apps.values() if a["domain"] == "api.pl4m.com"]
         self.assertEqual(app["policies"][0]["name"], "me")
         self.assertEqual(app["policies"][1], {"id": "pol-reusable", "precedence": 2})
-        curl = [a for a, _, _ in self.m.calls if a[0] == "curl"]
-        self.assertEqual(curl, [["curl", "-sI", "--max-time", "10", "https://api.pl4m.com"]])
+        curl = [a for a, _, _ in self.m.calls if a[0] == "curl" and "-sI" in a]
+        self.assertEqual(curl, [["curl", "-sI", "--max-time", "10", "--resolve", "api.pl4m.com:443:104.16.1.1",
+                                 "https://api.pl4m.com"]])
         self.assert_untouched_except("api.pl4m.com")
 
     def test_route_is_idempotent(self):
@@ -691,6 +715,88 @@ class ReviewFixTests(RouteBase):
         self.assertTrue(any(m == "PATCH" for m, _, _ in self.cf.writes))
         self.assertEqual(self.run_cli("unroute", "studio", "old.pl4m.com", "--delete-access"), 0, self.output)
         self.assertEqual(self.run_cli("rm", "studio", "--force"), 0, self.output)
+
+
+class DnsCheckTests(RouteBase):
+    """route's Access check must not mistake a not-yet-resolvable name for a missing Access app."""
+
+    def test_local_negative_cache_is_bypassed(self):
+        # The hub's resolver cached NXDOMAIN for the new name; 1.1.1.1 already has it.
+        self.m.local_nxdomain = True
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
+        self.assertEqual(len(self.records("api.pl4m.com")), 1, "record must survive a stale local cache")
+        self.assertIn("302 to Access", self.output)
+        doh = [a for a, _, _ in self.m.calls if any("dns-query" in x for x in a)]
+        self.assertIn("cloudflare-dns.com:443:1.1.1.1", doh[0], "DoH itself must not use the local resolver")
+
+    def test_dig_fallback_when_doh_fails(self):
+        self.m.local_nxdomain, self.m.doh_ok = True, False
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
+        self.assertEqual(len(self.records("api.pl4m.com")), 1)
+        self.assertTrue([a for a, _, _ in self.m.calls if a[0] == "dig" and "@1.1.1.1" in a])
+
+    def test_unresolved_with_confirmed_access_app_keeps_record(self):
+        # Even 1.1.1.1 doesn't have it yet; the Access app is in the API, so keep the record.
+        self.m.public_ip, self.m.local_nxdomain = None, True
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
+        self.assertEqual(len(self.records("api.pl4m.com")), 1)
+        self.assertIn("confirmed via the API", self.err.getvalue())
+        self.assertEqual(self.sleeps, self.tries() - 1, "should retry before giving up")
+
+    def test_unresolved_with_preexisting_wildcard_access_app_keeps_record(self):
+        self.cf.add_app("*.pl4m.com", [{"id": "p", "reusable": True}])
+        self.m.public_ip, self.m.has_dig, self.m.doh_ok = None, False, False
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
+        self.assertEqual(len(self.records("api.pl4m.com")), 1)
+
+    def test_unresolved_without_confirmed_access_app_rolls_back(self):
+        self.m.public_ip = None
+        real = self.cf.route
+
+        def lose_app(method, path, q, data):  # Access POST "succeeds" but nothing is stored
+            if method == "POST" and path.endswith("/access/apps"):
+                return {"id": "ghost", "domain": data["domain"]}
+            return real(method, path, q, data)
+
+        self.cf.route = lose_app
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 1)
+        self.assertEqual(self.records("api.pl4m.com"), [])
+
+    def test_unresolved_with_policyless_access_app_rolls_back(self):
+        self.cf.add_app("api.pl4m.com", [])  # exists, but gates nothing
+        self.m.public_ip = None
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 1)
+        self.assertEqual(self.records("api.pl4m.com"), [])
+
+    def test_answer_without_access_still_rolls_back(self):
+        # Once anything answers without Access, an Access app in the API is not enough.
+        self.m.local_nxdomain = True
+        self.m.curl = "HTTP/2 200\r\n\r\n"
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 1)
+        self.assertEqual(self.records("api.pl4m.com"), [])
+
+    def tries(self):
+        return cft.Ctx(self.env, None, None, None, None).tries
+
+
+class SshUserTests(Base):
+    def test_ssh_user_at_host(self):
+        self.m = FakeMachine(self.cf, os_="Linux")
+        self.m.connect_tunnel = lambda: self.tid("trl-fedora")
+        self.assertEqual(self.run_cli("add", "trl-fedora", "--ssh", "tyler@trl-fedora.tail1234.ts.net"), 0,
+                         self.output)
+        for argv, _, _ in self.m.calls:
+            if argv[0] == "ssh":
+                self.assertEqual(argv[-3:-1], ["--", "tyler@trl-fedora.tail1234.ts.net"])
+
+    def test_bad_user_or_host_rejected(self):
+        for dest in ("-oProxyCommand=x@host", "user@-oProxyCommand=x", "@host", "user@", "a@b@c",
+                     "us er@host", "user@ho;st", "user@"):
+            self.m.calls.clear()
+            self.assertEqual(self.run_cli("add", "studio", f"--ssh={dest}"), 1, dest)
+            self.assertIn("invalid ssh", self.err.getvalue(), dest)
+            self.assertEqual(self.m.calls, [], dest)
+        self.assertEqual(self.cf.writes, [])
 
 
 # ── rm / ls / migrate ────────────────────────────────────────────────────────

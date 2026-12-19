@@ -53,8 +53,11 @@ This adds the ingress rule (the `http_status:404` catch-all stays last), makes
 sure an Access app protects the hostname, and upserts the proxied CNAME. If no
 Access app exists, it copies the policies from `--access-like` (default
 `my.pl4m.com`). The Access app is created before the DNS record. Then it checks
-that `curl -sI https://<hostname>` returns a 302 to `*.cloudflareaccess.com`.
-If it doesn't, it removes the DNS record and exits non-zero.
+that `curl -sI -H 'Accept: text/html' https://<hostname>` returns a 302 to
+`*.cloudflareaccess.com`, or a 401 with `WWW-Authenticate: Cloudflare-Access …`
+(how an app with Managed OAuth answers non-browser clients). A 401 without that
+challenge counts as unprotected. If the check fails, it removes the DNS record
+and exits non-zero.
 
 The check resolves the name through 1.1.1.1 (DoH, or `dig @1.1.1.1`) and pins
 curl to that address, because the hub's own resolver often negative-caches a

@@ -665,16 +665,24 @@ def resolve_public(ctx, host):
 
 
 def verify_access(ctx, host):
-    """Check that https://host answers 302 -> *.cloudflareaccess.com.
+    """Check that https://host is gated by Access.
 
-    Returns (outcome, seen): outcome is "ok", "unresolved" (the name never
+    Gated means either a 302 to *.cloudflareaccess.com (the browser login flow), or
+    a 401 whose WWW-Authenticate challenge is `Cloudflare-Access ...`: with Managed
+    OAuth enabled on the app, Access answers non-browser clients that way. The probe
+    sends Accept: text/html so it normally gets the 302; the 401 form is accepted
+    too, in case Access answers that way anyway. A 401 without the Access challenge
+    could come from the origin itself, so it counts as unprotected.
+
+    Returns (outcome, seen): outcome is "ok" (seen says which signal), "unresolved" (the name never
     resolved, so nothing was learned) or "fail" (it answered, and not with Access).
     """
     seen, answered = "no response", False
     for i in range(ctx.tries):
         ip = resolve_public(ctx, host)
         pin = ["--resolve", f"{host}:443:{ip}"] if ip else []
-        r = ctx.runner(["curl", "-sI", "--max-time", "10", *pin, f"https://{host}"], None, scrubbed_env(ctx.env))
+        r = ctx.runner(["curl", "-sI", "--max-time", "10", "-H", "Accept: text/html", *pin, f"https://{host}"],
+                       None, scrubbed_env(ctx.env))
         if r.returncode == CURL_COULDNT_RESOLVE:
             seen = "could not resolve " + host
         elif r.returncode == 0 and r.stdout:
@@ -683,7 +691,9 @@ def verify_access(ctx, host):
             code = status.group(1) if status else "?"
             loc_host = (urllib.parse.urlparse(loc.group(1)).hostname or "") if loc else ""
             if code == "302" and loc_host.endswith(".cloudflareaccess.com"):
-                return "ok", None
+                return "ok", "302 to Access"
+            if code == "401" and re.search(r"(?im)^www-authenticate:[ \t]*Cloudflare-Access\b", r.stdout):
+                return "ok", "401 Cloudflare-Access challenge (Managed OAuth)"
             answered = True
             seen = f"HTTP {code}" + (f" -> {loc.group(1)}" if loc else "")
         else:
@@ -802,7 +812,7 @@ def cmd_route(ctx, args):
     ctx.con.step(f"checking https://{host} is behind Access")
     outcome, seen = verify_access(ctx, host)
     if outcome == "ok":
-        ctx.con.ok(f"https://{host} -> 302 to Access")
+        ctx.con.ok(f"https://{host} -> {seen}")
         return 0
     if outcome == "unresolved" and access_confirmed(api, host):
         # Nothing answered, so nothing is public yet, and the API shows the Access

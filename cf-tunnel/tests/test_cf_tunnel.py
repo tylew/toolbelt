@@ -148,6 +148,11 @@ class FakeCloudflare:
         return 404, f"unhandled {method} {path}"
 
 
+OAUTH_401 = ("HTTP/2 401\r\nwww-authenticate: Cloudflare-Access resource_metadata="
+             "\"https://{host}/.well-known/cloudflare-access-protected-resource/\"\r\n"
+             "content-type: application/json\r\n\r\n")
+
+
 class Result:
     def __init__(self, rc=0, out="", err=""):
         self.returncode, self.stdout, self.stderr = rc, out, err
@@ -169,6 +174,7 @@ class FakeMachine:
         self.scripts = []      # (kind, stdin) for every non-probe script run
         self.curl = "HTTP/2 302\r\nlocation: https://team.cloudflareaccess.com/cdn-cgi/access/login\r\n\r\n"
         self.connect_tunnel = None
+        self.access_oauth = None  # None | "by-accept" | "always-401"
         # DNS as seen from the hub: what 1.1.1.1 answers (None = NXDOMAIN), whether
         # the local resolver has the name negative-cached, and which tools exist.
         self.public_ip = "104.16.1.1"
@@ -190,6 +196,11 @@ class FakeMachine:
             if not self.has_dig:
                 raise FileNotFoundError("dig")
             return Result(0, f"{self.public_ip}\n" if self.public_ip else "")
+        if argv[0] == "curl" and self.access_oauth:
+            # Managed OAuth: browsers get the login redirect, other clients a 401 challenge.
+            if "Accept: text/html" in argv and self.access_oauth != "always-401":
+                return Result(0, self.curl)
+            return Result(0, OAUTH_401.format(host=argv[-1].removeprefix("https://")))
         if argv[0] == "curl":
             pinned = "--resolve" in argv
             if not pinned and self.local_nxdomain:
@@ -506,7 +517,7 @@ class RouteTests(RouteBase):
         self.assertEqual(app["policies"][0]["name"], "me")
         self.assertEqual(app["policies"][1], {"id": "pol-reusable", "precedence": 2})
         curl = [a for a, _, _ in self.m.calls if a[0] == "curl" and "-sI" in a]
-        self.assertEqual(curl, [["curl", "-sI", "--max-time", "10", "--resolve", "api.pl4m.com:443:104.16.1.1",
+        self.assertEqual(curl, [["curl", "-sI", "--max-time", "10", "-H", "Accept: text/html", "--resolve", "api.pl4m.com:443:104.16.1.1",
                                  "https://api.pl4m.com"]])
         self.assert_untouched_except("api.pl4m.com")
 
@@ -797,6 +808,47 @@ class SshUserTests(Base):
             self.assertIn("invalid ssh", self.err.getvalue(), dest)
             self.assertEqual(self.m.calls, [], dest)
         self.assertEqual(self.cf.writes, [])
+
+
+class OAuthAccessTests(RouteBase):
+    """Access apps with Managed OAuth answer non-browser clients with a 401 challenge."""
+
+    def probes(self):
+        return [a for a, _, _ in self.m.calls if a[0] == "curl" and "-sI" in a]
+
+    def test_probe_asks_like_a_browser(self):
+        self.m.access_oauth = "by-accept"
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
+        self.assertEqual(len(self.records("api.pl4m.com")), 1)
+        for argv in self.probes():
+            self.assertIn("Accept: text/html", argv[argv.index("-H") + 1:argv.index("-H") + 2])
+
+    def test_oauth_401_challenge_is_protected(self):
+        self.m.access_oauth = "always-401"
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
+        self.assertEqual(len(self.records("api.pl4m.com")), 1, "a gated hostname must not be rolled back")
+        self.assertIn("401 Cloudflare-Access challenge", self.output)
+
+    def test_oauth_401_capitalised_http1_header(self):
+        self.m.curl = ('HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Cloudflare-Access '
+                       'resource_metadata="https://x/.well-known/cloudflare-access-protected-resource/"\r\n\r\n')
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
+
+    def test_plain_401_is_unprotected(self):
+        for resp in ("HTTP/2 401\r\ncontent-type: text/plain\r\n\r\n",
+                     'HTTP/2 401\r\nwww-authenticate: Basic realm="origin"\r\n\r\n',
+                     "HTTP/2 401\r\nx-www-authenticate: Cloudflare-Access\r\n\r\n",
+                     "HTTP/2 401\r\nwww-authenticate: Bearer, Cloudflare-Access\r\n\r\n",
+                     "HTTP/2 200\r\nwww-authenticate: Cloudflare-Access\r\n\r\n"):
+            self.m.curl = resp
+            self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 1, resp)
+            self.assertEqual(self.records("api.pl4m.com"), [], resp)
+            self.assertIn("did not redirect to Access", self.output)
+
+    def test_browser_302_still_accepted(self):
+        self.assertEqual(self.run_cli("route", "studio", "api.pl4m.com", "8080"), 0, self.output)
+        self.assertEqual(len(self.records("api.pl4m.com")), 1)
+        self.assertEqual(self.sleeps, 0)
 
 
 # ── rm / ls / migrate ────────────────────────────────────────────────────────

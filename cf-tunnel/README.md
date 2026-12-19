@@ -32,7 +32,7 @@ Every command that changes something takes `--dry-run`.
 
 ```sh
 cf-tunnel add studio --local            # the hub itself
-cf-tunnel add trl-fedora                # ssh trl-fedora (or --ssh <tailnet-host>)
+cf-tunnel add trl-fedora                # ssh trl-fedora (or --ssh [user@]<tailnet-host>)
 ```
 
 This creates the tunnel (or reuses it), installs cloudflared if it's missing,
@@ -55,6 +55,13 @@ Access app exists, it copies the policies from `--access-like` (default
 `my.pl4m.com`). The Access app is created before the DNS record. Then it checks
 that `curl -sI https://<hostname>` returns a 302 to `*.cloudflareaccess.com`.
 If it doesn't, it removes the DNS record and exits non-zero.
+
+The check resolves the name through 1.1.1.1 (DoH, or `dig @1.1.1.1`) and pins
+curl to that address, because the hub's own resolver often negative-caches a
+brand-new name for minutes. If the name still doesn't resolve after the retries,
+nothing is public yet: the record stays only if the API shows an Access app with
+a policy covering the hostname, and `route` warns you to re-check later.
+Otherwise it rolls back as above.
 
 It only touches the hostname you name. It won't overwrite a record that isn't a
 tunnel CNAME (the zone also serves the marketing site and hosty), and it won't
